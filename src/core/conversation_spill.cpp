@@ -240,6 +240,67 @@ void ConversationSpillCache::remove_entry_files(const Entry& entry, std::string*
     if (!ok && error != nullptr) *error = "cannot remove spill files for " + entry.stem.string();
 }
 
+void ConversationSpillCache::remove_stem_files(const std::filesystem::path& stem, size_t stages) {
+    if (stem.empty()) return;
+    Entry entry;
+    entry.stem = stem;
+    entry.stages = stages;
+    remove_entry_files(entry, nullptr);
+}
+
+bool ConversationSpillCache::commit_entry(Entry& entry, uint64_t total, std::string& error) {
+    const std::filesystem::path stem = entry.stem;
+    const size_t stages = (size_t) entry.stages;
+    if (!write_sidecar(entry.meta_path(), entry, error)) {
+        remove_stem_files(stem, stages);
+        return false;
+    }
+    try {
+        entries_.push_back(std::move(entry));
+    } catch (const std::bad_alloc&) {
+        remove_stem_files(stem, stages);
+        error = "not enough RAM to index conversation spill file";
+        return false;
+    }
+    bytes_ += total;
+    enforce_budget();
+    return true;
+}
+
+bool ConversationSpillCache::valid_source_stages(const std::vector<SavedConversation>& metas,
+                                                 const std::vector<std::vector<SessionKvSource>>& sources,
+                                                 std::string& error) const {
+    if (!enabled_) { error = "spill cache is disabled"; return false; }
+    if (metas.empty()) { error = "spill needs at least one stage"; return false; }
+    if (metas.size() != sources.size()) { error = "spill stage and source counts differ"; return false; }
+    if (metas.size() > kMaxStages) { error = "too many stages for a spill sidecar"; return false; }
+    const auto& first = metas.front();
+    for (size_t k = 0; k < metas.size(); ++k) {
+        const auto& m = metas[k];
+        if (!m.kv.empty()) { error = "spill sources must not carry a host K/V image"; return false; }
+        if (m.live.ids.empty()) { error = "spill needs a conversation with tokens"; return false; }
+        if (!m.live.stage_parts.empty()) { error = "spill needs the checkpoints split into stage images"; return false; }
+        if (m.live.ids.size() > kMaxSidecarIds || m.checkpoints.size() > kMaxSidecarEntries) {
+            error = "conversation is too large for a spill sidecar"; return false;
+        }
+        if (m.live.ids != first.live.ids || m.live.imgs != first.live.imgs || m.cvec != first.cvec) {
+            error = "spill stages do not describe the same conversation"; return false;
+        }
+        if (m.checkpoints.size() != first.checkpoints.size()) {
+            error = "spill stages have different checkpoint counts"; return false;
+        }
+        for (size_t i = 0; i < m.checkpoints.size(); ++i) {
+            const auto& c = m.checkpoints[i];
+            if (!c.stage_parts.empty()) { error = "spill needs the checkpoints split into stage images"; return false; }
+            if (c.ids.size() != first.checkpoints[i].ids.size() || c.pinned != first.checkpoints[i].pinned) {
+                error = "spill stages have different checkpoint chains"; return false;
+            }
+        }
+        if (sources[k].empty()) { error = "spill stage has no K/V sources"; return false; }
+    }
+    return true;
+}
+
 std::filesystem::path ConversationSpillCache::next_stem() {
     std::error_code ec;
     std::filesystem::path stem;
@@ -416,6 +477,7 @@ bool ConversationSpillCache::spill(const SavedConversation& image, std::string& 
     for (const auto& part : image.stage_images)
         if (has_parts(part)) { error = "spill needs the checkpoints split into stage images"; return false; }
 
+    drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
     std::filesystem::path stem;
     uint64_t total = 0;
     std::vector<uint64_t> stage_bytes;
@@ -423,7 +485,7 @@ bool ConversationSpillCache::spill(const SavedConversation& image, std::string& 
         stem = next_stem();
         SessionWriteOptions options;
         options.durable = false;   // a torn cache file fails its payload hash and is discarded
-        options.min_free_bytes = 0;
+        options.min_free_bytes = uint64_t(1) << 30;
         options.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
         for (size_t k = 0; k < stages; ++k) {
             const SavedConversation& part = k == 0 ? image : image.stage_images[k - 1];
@@ -431,17 +493,11 @@ bool ConversationSpillCache::spill(const SavedConversation& image, std::string& 
             SessionStatus status;
             if (!session_file_write(stem.string() + (k == 0 ? "" : ".s" + std::to_string(k)) + ".sess",
                                     part, identity_, bytes, error, options, &status)) {
-                Entry cleanup;
-                cleanup.stem = stem;
-                cleanup.stages = k + 1;
-                remove_entry_files(cleanup, nullptr);
+                remove_stem_files(stem, k + 1);
                 return false;
             }
             if (bytes > budget_ || total > budget_ - bytes) {
-                Entry cleanup;
-                cleanup.stem = stem;
-                cleanup.stages = stages;
-                remove_entry_files(cleanup, nullptr);
+                remove_stem_files(stem, stages);
                 error = "snapshot exceeds the disk cache limit";
                 return false;
             }
@@ -458,29 +514,58 @@ bool ConversationSpillCache::spill(const SavedConversation& image, std::string& 
         entry.live_meta.imgs = image.live.imgs;
         entry.checkpoints.reserve(image.checkpoints.size());
         for (const auto& c : image.checkpoints) entry.checkpoints.push_back({c.ids.size(), c.pinned});
-        if (!write_sidecar(stem.string() + ".meta", entry, error)) {
-            remove_entry_files(entry, nullptr);
-            return false;
-        }
-        try {
-            entries_.push_back(std::move(entry));
-        } catch (const std::bad_alloc&) {
-            Entry cleanup;
-            cleanup.stem = stem;
-            cleanup.stages = stages;
-            remove_entry_files(cleanup, nullptr);
-            error = "not enough RAM to index conversation spill file";
-            return false;
-        }
-        bytes_ += total;
-        enforce_budget();
-        return true;
+        return commit_entry(entry, total, error);
     } catch (const std::bad_alloc&) {
-        Entry cleanup;
-        cleanup.stem = stem;
-        cleanup.stages = stages;
-        remove_entry_files(cleanup, nullptr);
+        remove_stem_files(stem, stages);
         error = "not enough RAM to spill a conversation";
+        return false;
+    }
+}
+
+bool ConversationSpillCache::spill_sources(std::vector<SavedConversation> metas,
+                                           std::vector<std::vector<SessionKvSource>> sources, std::string& error) {
+    if (!valid_source_stages(metas, sources, error)) return false;
+    const size_t stages = metas.size();
+    drop_superseded(metas[0].live.ids, metas[0].live.imgs, metas[0].checkpoints, metas[0].cvec);
+    std::filesystem::path stem;
+    uint64_t total = 0;
+    std::vector<uint64_t> stage_bytes;
+    try {
+        stem = next_stem();
+        SessionWriteOptions options;
+        options.durable = false;
+        options.min_free_bytes = uint64_t(1) << 30;
+        options.progress = [](uint64_t, uint64_t) { strata::core::progress_beat(); };
+        for (size_t k = 0; k < stages; ++k) {
+            size_t bytes = 0;
+            SessionStatus status;
+            if (!session_file_write(stem.string() + (k == 0 ? "" : ".s" + std::to_string(k)) + ".sess",
+                                    metas[k], sources[k], identity_, bytes, error, options, &status)) {
+                remove_stem_files(stem, k + 1);
+                return false;
+            }
+            if (bytes > budget_ || total > budget_ - bytes) {
+                remove_stem_files(stem, stages);
+                error = "snapshot exceeds the disk cache limit";
+                return false;
+            }
+            total += bytes;
+            stage_bytes.push_back(bytes);
+        }
+        Entry entry;
+        entry.stem = stem;
+        entry.file_bytes = total;
+        entry.stage_bytes = std::move(stage_bytes);
+        entry.stages = stages;
+        entry.cvec = metas[0].cvec;
+        entry.live_meta.ids = metas[0].live.ids;
+        entry.live_meta.imgs = metas[0].live.imgs;
+        entry.checkpoints.reserve(metas[0].checkpoints.size());
+        for (const auto& c : metas[0].checkpoints) entry.checkpoints.push_back({c.ids.size(), c.pinned});
+        return commit_entry(entry, total, error);
+    } catch (const std::bad_alloc&) {
+        remove_stem_files(stem, stages);
+        error = "not enough RAM to spill a conversation from the device";
         return false;
     }
 }

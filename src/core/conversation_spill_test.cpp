@@ -3,9 +3,11 @@
 // Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/conversation_spill.hpp"
 
+#include <array>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -36,6 +38,34 @@ std::vector<uint8_t> bytes_of(size_t n, uint8_t seed) {
     std::vector<uint8_t> v(n);
     for (size_t i = 0; i < n; ++i) v[i] = uint8_t(i * 7u + seed);
     return v;
+}
+
+SessionKvSource source_from(const ConversationKv& kv) {
+    std::array<std::vector<uint8_t>, 5> parts;
+    const ConversationBuffer* buffers[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+    for (size_t i = 0; i < 5; ++i) {
+        parts[i].resize(buffers[i]->size());
+        buffers[i]->visit(0, buffers[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+            std::memcpy(parts[i].data() + at, p, n);
+            return true;
+        });
+    }
+    SessionKvSource s;
+    s.format = kv.format;
+    s.cells = kv.cells;
+    s.heads = kv.heads;
+    s.head_dim = kv.head_dim;
+    s.page_size = kv.page_size;
+    s.pooled_rows = kv.pooled_rows;
+    s.idx_dim = kv.idx_dim;
+    for (size_t i = 0; i < 5; ++i) s.sizes[i] = parts[i].size();
+    s.read = [parts](size_t part, size_t offset, void* dst, size_t n) {
+        if (part >= 5 || offset > parts[part].size() || n > parts[part].size() - offset) return false;
+        std::memcpy(dst, parts[part].data() + offset, n);
+        return true;
+    };
+    s.error = [] { return std::string("source read failed"); };
+    return s;
 }
 
 ConversationCheckpoint checkpoint(const std::vector<int32_t>& ids, uint8_t seed) {
@@ -255,6 +285,44 @@ void test_trim(const fs::path& dir, const SessionFileIdentity& id) {
     (void) id;
 }
 
+void test_source_spill(const fs::path& dir, const SessionFileIdentity& id) {
+    const std::vector<int32_t> ids{91, 92, 93, 94, 95};
+    SavedConversation meta0 = part(ids, 0, 2, 3, {2, 4}, 0);
+    SavedConversation meta1 = part(ids, 2, 4, 30, {2, 4}, 0);
+    const ConversationKv want0 = meta0.kv[0];
+    const ConversationKv want1 = meta1.kv[0];
+    meta0.kv.clear();
+    meta1.kv.clear();
+
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error), "open for a source spill");
+    std::vector<SavedConversation> metas;
+    metas.push_back(std::move(meta0));
+    metas.push_back(std::move(meta1));
+    std::vector<std::vector<SessionKvSource>> sources;
+    sources.push_back({source_from(want0)});
+    sources.push_back({source_from(want1)});
+    const bool spilled = tier.spill_sources(std::move(metas), std::move(sources), error);
+    if (!spilled) std::fprintf(stderr, "source spill error: %s\n", error.c_str());
+    check(spilled, "spill two stages from sources");
+    check(error.empty() && tier.size() == 1, "source spill indexes one conversation");
+
+    const std::vector<int32_t> prompt{91, 92, 93, 94, 95, 96};
+    const auto match = tier.best(prompt, {}, true);
+    check(match && match.tokens == 5 && match.stages == 2, "source spill matches the live prefix");
+    check(match.read_peak > 0, "source spill reports a read peak");
+    check(file_exists(match.path) && file_exists(fs::path(match.path).replace_extension(".s1.sess")) &&
+          file_exists(fs::path(match.path).replace_extension(".meta")), "source spill writes both stages and a sidecar");
+
+    SavedConversation back;
+    check(tier.load(match.path, back, default_limits(2), error), "load a source spill");
+    check(back.live.ids == ids && back.kv.size() == 1 && same_kv(back.kv[0], want0),
+          "source spill round-trips the streamed K/V");
+    check(back.checkpoints.size() == 2 && back.checkpoints[0].pinned && !back.checkpoints[1].pinned,
+          "source spill keeps the checkpoint metadata");
+}
+
 void test_cache_callback(const fs::path& dir, const SessionFileIdentity& id) {
     ConversationSpillCache tier;
     std::string error;
@@ -290,6 +358,7 @@ int main() {
     test_image_identity(root / "images", id);
     test_budget_eviction(root / "budget", id);
     test_trim(root / "trim", id);
+    test_source_spill(root / "source", id);
     test_cache_callback(root / "callback", id);
     fs::remove_all(root);
     std::printf("conversation_spill_test: %d checks passed\n", checks);

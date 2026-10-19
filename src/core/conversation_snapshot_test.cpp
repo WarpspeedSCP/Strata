@@ -157,6 +157,12 @@ void full_session(int fmt, int mode, int experts) {
         std::vector<SessionKvSource> sources;
         check(conversation_snapshot_sources(meta,sources,view,ss,g,draft.state,err),"disk-save sources");
         check(meta.kv.empty() && sources.size()==b.kv.size(),"one source per K/V layer, none captured");
+        SavedConversation no_draft_meta;
+        std::vector<SessionKvSource> no_draft_sources;
+        check(conversation_snapshot_sources(no_draft_meta,no_draft_sources,view,ss,g,nullptr,err),
+              "disk-save sources without the draft ring");
+        check(no_draft_meta.kv.empty() && no_draft_sources.size()+1==sources.size(),
+              "a null draft omits exactly the draft source");
         const SessionFileIdentity id{1,2};
         namespace fs=std::filesystem;
         const fs::path dir=fs::temp_directory_path()/("strata-snap-test-"+std::to_string(experts)+"-"+

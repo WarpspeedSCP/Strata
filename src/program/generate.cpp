@@ -8979,6 +8979,45 @@ int main(int argc, char** argv) {
                 ~MergeBack() { if (on && !strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear(); }
             } merge_back{cs, checks, n_st > 0};
             const strata::core::ConversationView view{live, live_imgs, n_st > 0 ? cs.stage0 : checks, cvec_cached};
+            auto spill_current_from_device = [&]() -> bool {
+                if (!conversation_spill.enabled()) return false;
+                std::vector<strata::core::SavedConversation> metas;
+                std::vector<std::vector<strata::core::SessionKvSource>> sources;
+                std::string spill_error;
+                metas.reserve(1 + n_st);
+                sources.reserve(1 + n_st);
+                {
+                    strata::core::SavedConversation meta;
+                    std::vector<strata::core::SessionKvSource> src;
+                    if (!strata::core::conversation_snapshot_sources(meta, src, view, ss, g, draft0, spill_error))
+                        return false;
+                    metas.push_back(std::move(meta));
+                    sources.push_back(std::move(src));
+                }
+                for (size_t k = 0; k < n_st; ++k) {
+                    const strata::core::OnDevice on(stages[k]->dev);
+                    const strata::core::ConversationView view_k{live, live_imgs, cs.parts[k], cvec_cached};
+                    strata::core::SavedConversation meta;
+                    std::vector<strata::core::SessionKvSource> src;
+                    if (!strata::core::conversation_snapshot_sources(meta, src, view_k, stages[k]->ss, g,
+                                                                     draft_of(k), spill_error))
+                        return false;
+                    metas.push_back(std::move(meta));
+                    sources.push_back(std::move(src));
+                }
+                const auto t0 = Clock::now();
+                if (!conversation_spill.spill_sources(std::move(metas), std::move(sources), spill_error)) {
+                    std::fprintf(stderr, "strata serve: conversation cache disk: could not spill from the device "
+                                 "(%s); dropping it\n", spill_error.c_str());
+                    return false;
+                }
+                std::fprintf(stderr, "strata serve: conversation cache disk: spilled %zu tokens (%zu stages) from "
+                             "the device in %.1f ms; disk=%zu files %llu MiB\n", live.size(), 1 + n_st,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             conversation_spill.size(),
+                             (unsigned long long) (conversation_spill.bytes() >> 20));
+                return true;
+            };
             auto reuse = conversations.take_reuse();
             std::vector<strata::core::ConversationKvReuse> stage_reuse = std::move(reuse.stages);
             stage_reuse.resize(n_st);
@@ -9030,6 +9069,7 @@ int main(int argc, char** argv) {
             // capacity and directories, and put() charges that same true size -
             // a capped figure would under-evict and overfill the budget.
             if (!conversations.make_room(estimate, held)) {
+                if (spill_current_from_device()) return true;
                 std::fprintf(stderr, "strata serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
                 return true;
@@ -9060,6 +9100,7 @@ int main(int argc, char** argv) {
                        conversations.evict_oldest())
                     ++evicted;
                 if (!admit()) {
+                    if (spill_current_from_device()) return true;
                     std::fprintf(stderr, "strata serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());

@@ -81,6 +81,9 @@ public:
     bool load(const std::string& path, SavedConversation& image,
               const std::vector<SessionReadLimits>& limits, std::string& error) const;
     bool spill(const SavedConversation& image, std::string& error);
+    // Writes one session file per stage straight from the sources; no host image is captured.
+    bool spill_sources(std::vector<SavedConversation> metas,
+                       std::vector<std::vector<SessionKvSource>> sources, std::string& error);
     bool erase(const std::string& path, std::string& error);
     size_t drop_superseded(const std::vector<int32_t>& ids,
                            const std::vector<ConversationImageKey>& images,
@@ -116,6 +119,10 @@ private:
     bool write_sidecar(const std::filesystem::path& meta, const Entry& entry, std::string& error) const;
     std::filesystem::path next_stem();
     void remove_entry_files(const Entry& entry, std::string* error);
+    void remove_stem_files(const std::filesystem::path& stem, size_t stages);
+    bool commit_entry(Entry& entry, uint64_t total, std::string& error);
+    bool valid_source_stages(const std::vector<SavedConversation>& metas,
+                             const std::vector<std::vector<SessionKvSource>>& sources, std::string& error) const;
 
     bool enabled_ = false;
     SessionFileIdentity identity_{};
