@@ -264,6 +264,25 @@ try:
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+# Request priority (--priority-admit): a prompt's first tokens identify its conversation.  The engine answers a `TIER`
+# query with the class it knows that prompt by (live / hot / cold), and admissions and prompt-read yields follow it.
+# The key is the same on both sides (strata/core/priority.hpp): FNV-1a 64 of the first PRIORITY_KEY_TOKENS ids, probed
+# at every PRIORITY_PROBE_STEP boundary, so a candidate is matched at the longest boundary its own length reaches.
+PRIORITY_KEY_TOKENS = 8192      # first tokens that classify a prompt
+PRIORITY_PROBE_STEP = 512       # hash probes at 512, 1024, ..., 8192
+PRIORITY_QUERY_S = _timeout_env("STRATA_PRIORITY_QUERY_S", 0.10) or 0.10   # how long a request waits for its class
+
+
+def priority_token_hash(ids, n: int) -> int:
+    """FNV-1a 64 with a final fold of the high half over ids[0..n), as strata::core::priority_token_hash."""
+    h = 1469598103934665603
+    for token in ids[:n]:
+        h ^= token & 0xFFFFFFFF
+        h = (h * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+        h ^= h >> 32
+    return h
+
+
 STALL_CPU_EPS_S = 0.5       # CPU seconds the engine may use in the whole stall window and still count as frozen
 STALL_IO_EPS_B = 1 << 20    # bytes read or written in that window
 

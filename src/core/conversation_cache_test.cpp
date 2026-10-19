@@ -1,4 +1,5 @@
 #include "strata/core/conversation_cache.hpp"
+#include "strata/core/priority.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -22,6 +23,12 @@ SavedConversation image(std::initializer_list<int32_t> ids, bool cvec = true) {
 }
 
 int main() {
+    {   // the priority key: serve/server.py's priority_token_hash must give the same answer (serve/test_priority.py)
+        const int32_t ids[] = {1, 2, 3};
+        check(priority_token_hash(ids, 3) == 0xc3f510bd5e16f7f6ull, "the priority key's hash of [1, 2, 3]");
+        check(priority_token_hash(ids, 0) == 1469598103934665603ull, "no tokens: the FNV offset basis");
+        check(kPriorityProbeStep == 512 && kPriorityKeyTokens == 8192, "the probe step and the key length");
+    }
     {
         ConversationBuffer bytes;
         const size_t first = ConversationBuffer::segment_bytes + 17;
