@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -198,6 +199,22 @@ int64_t conversation_prefix(const ConversationCheckpoint& c, const std::vector<T
     return (int64_t) n;
 }
 
+// The same exact-prefix test at a chosen checkpoint length `n`, for an image whose live state is longer than the
+// checkpoint: `n` ids and the images below it must match, and a checkpoint may not consume the last prompt token.
+template<class Token>
+int64_t conversation_prefix_at(const ConversationCheckpoint& c, const std::vector<Token>& prompt,
+                               const std::vector<ConversationImageKey>& images, size_t n) {
+    if (n == 0 || n >= prompt.size() || n > c.ids.size()) return 0;
+    if (!std::equal(c.ids.begin(), c.ids.begin() + (std::ptrdiff_t) n, prompt.begin())) return 0;
+    size_t j = 0;
+    for (const auto& image : images) {
+        if (image.start >= (int64_t) n) continue;
+        if (j == c.imgs.size() || !(c.imgs[j++] == image)) return 0;
+    }
+    if (j != c.imgs.size()) return 0;
+    return (int64_t) n;
+}
+
 class ConversationCache {
 public:
     struct Match {
@@ -206,9 +223,28 @@ public:
         bool live = false;
         uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
     };
+    // Receives an entry evict_oldest() would drop (and every parked entry at shutdown): a disk tier's chance to keep
+    // it.  The image is moved; a callback that fails simply drops it.
+    using SpillFn = std::function<void(SavedConversation&&)>;
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
         : budget_(budget), slots_(slots), min_tokens_(min_tokens) {}
+    void set_spill(SpillFn fn) { spill_ = std::move(fn); }
+    /// Shutdown: hand every parked entry, pinned ones included, to the spill callback.  Returns how many.
+    size_t spill_all() {
+        size_t n = 0;
+        while (!entries_.empty()) {
+            const size_t bytes = entries_.front().bytes();
+            if (spill_) spill_(std::move(entries_.front()));
+            bytes_ -= bytes;
+            entries_.pop_front();
+            serials_.pop_front();
+            ++evictions_;
+            ++n;
+        }
+        reuse_ = {};
+        return n;
+    }
     bool enabled() const { return budget_ != 0 && slots_ != 0; }
     /// `--conversation-cache-min-tokens`: whether a conversation of this length is worth one of `slots`.  Every
     /// parked conversation costs a whole slot whatever its length, so a client that interleaves short side requests
@@ -342,7 +378,9 @@ public:
         // the oldest entry that holds no pinned shared prefix and is not the guarded (borrowed) donor
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].pinned() || (guarded_ != 0 && serials_[i] == guarded_)) continue;
-            bytes_ -= entries_[i].bytes();
+            const size_t n = entries_[i].bytes();
+            if (spill_) spill_(std::move(entries_[i]));
+            bytes_ -= n;
             erase(i);
             ++evictions_;
             return true;
@@ -441,6 +479,7 @@ private:
     std::deque<uint64_t> serials_;          // entries_[i]'s identity, never reused
     uint64_t next_serial_ = 1, guarded_ = 0;
     bool guard_blocked_ = false;
+    SpillFn spill_;
     ConversationKvReuse reuse_;
 };
 
