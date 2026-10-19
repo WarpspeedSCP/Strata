@@ -274,44 +274,112 @@ Measured session files and images:
 |---|---:|---|
 | 105K | 3,161 MiB file | two stages |
 | 110K | 3,295 MiB file | two stages |
-| 182K | 5.97 GB image, 5,243 MiB file | two stages |
-| 240K | 7.6 to 8.1 GB image, 6,790 MiB file | two stages |
+| 182K | 5.97 GB image, 5.22 GB file | two stages, 2.43 GB + 2.79 GB |
+| 240K | 7.6 to 8.1 GB image, 7.12 GB file | two stages |
 
-A restore asks for about 2.3 to 2.5 GiB plus the 1,024 MiB floor before it allocates. The session reader allocates a full `SavedConversation` image in host RAM, restores it to the GPUs, and then may retain the K/V in `ConversationCache` for the next park.
+A restore is admitted one stage at a time. For the 182K conversation, the stage 0 check asks for about 2.46 GiB plus the 1,024 MiB floor, and the stage 1 check asks for its own 2.8 GB after stage 0 is already in memory. The full host image is 5.97 GB across both stages. The session reader allocates a full `SavedConversation` image in host RAM, restores it to the GPUs, and then may retain the K/V in `ConversationCache` for the next park.
 
 The resident expert set was 33.55 GiB and page-locked when possible. The prompt path borrowed about 6.98 GiB of host expert copies on top of that. The live conversation state and checkpoint state are additional.
 
-The RAM cache budget, the physical-RAM admission check, and the prompt-path borrow are three separate allocations. Lowering the conversation-cache budget from 15 GiB to 8 or 6 GiB did not make the restore fit, because the restore still had to allocate a full image while the expert set and prompt borrows were resident.
+The cache budget, physical-RAM admission, prompt-path borrow, and restore read are four separate decisions. The budget is an upper bound, not a reservation. Lowering it from 15 GiB to 8 or 6 GiB did not free the one roughly 6 GB image the cache already held; it only reduced how many images could be parked. At 15 GiB with one slot, the cache also held one image, so the reduction freed little. At 8 GiB and 6 GiB, one 182K image nearly fills the budget by itself.
 
-## Design observations
+## Design critique
 
-The disk format and matching path are doing their job. Sidecars make prefix matching cheap, session files use O_DIRECT when available, spill files are byte-identical to the session format, and checkpoint trimming removes states that are not the shallowest, deepest, or pinned.
+The format and matching layer hold up. The sidecar matches exact token and image prefixes without reading K/V. Session files carry model and config identity. The writer uses O_DIRECT when the filesystem allows it. Checkpoint trimming keeps the shallowest, deepest, and pinned states. A taking restore erases the file, and a shallower prefix hit keeps it as a donor. The failures are in memory admission and policy, not in the on-disk format.
 
-The memory design has several weak points for high-context conversations.
+### The memory numbers
 
-1. The disk tier is downstream of RAM admission. A conversation must first fit the RAM budget and the physical gate before it can ever be spilled. At 240K, the second image was refused before it could reach disk. At 182K under load, the image was spilled but the restore was refused. A direct-to-disk path would not need the image to be resident first.
+| Item | Measured or estimated |
+|---|---:|
+| Resident expert set | 33.55 GiB, page-locked when possible |
+| Prompt-path host expert copies | 6.98 GiB |
+| 182K host image | 5.97 GB |
+| 182K stage files | 2.43 GB and 2.79 GB |
+| Stage 0 read admission | about 2.46 GiB plus the 1,024 MiB floor |
+| 240K host image | 7.6 to 8.1 GB |
+| 182K retained K/V | about 5.5 GB when the cache budget allows |
+| Cache budget | 6, 8, or 15 GiB, an upper bound |
 
-2. Restore allocates a full host image. The reader asks for the whole payload before copying to the GPU. A streamed reader that copies 16 MiB chunks from file to device would keep the host peak bounded and would remove the 2.4 GB admission requirement.
+Those items are decided by separate code paths. The cache budget is checked by `ConversationCache::make_room`. The physical floor is checked by `conversation_memory_admit` against `sample_host_memory`. The prompt borrow is laid out at startup. The restore read has its own `SessionReadLimits::admit` callback. Nothing owns the sum.
 
-3. Retained K/V is not dropped under physical pressure. After a restore, the host K/V may stay in `ConversationCache` for the next park. The physical admission check does not clear that retained buffer before refusing. Dropping it would cost one recapture later but could avoid a miss now.
+### 1. The disk tier is fed after RAM admission
 
-4. The prompt path duplicates expert data in host RAM. On this split it held about 6.98 GiB in addition to the 33.55 GiB resident set. `--no-prefill-borrow` and a smaller `--prefill` chunk are knobs worth measuring before changing the spill format.
+`park_current_body` calls `make_room`, then the physical-RAM loop, then captures the image with `conversation_snapshot_save`, and only then calls `put`. The spill callback runs from `evict_oldest` when a later park needs room. A conversation that does not fit the RAM budget or the physical gate is skipped before it can be spilled.
 
-5. Expert pages are page-locked. Locking 33.55 GiB improves latency but removes reclaim headroom under a desktop workload. `--resident-budget-gib` is the main lever for freeing that headroom.
+The 240K pair shows the first failure. Conversation B needed 7,247 MiB plus the floor and only 6,334 MiB was available. It was never parked, so it never reached disk. The 182K real-history run shows the second. The image was parked and spilled, but the restore was refused.
 
-6. The RAM budget and the physical floor are not coordinated. `make_room` reasons about `budget_`, not OS availability. A cache can be under budget and still unable to restore.
+The disk tier is therefore behind the gate it was meant to relieve. It helps only conversations that already fit in host RAM.
 
-7. The disk cap is fixed and eviction is by spill age. A free-space-aware cap and LRU on hit would bound actual disk cost and keep the working set longer. The file bytes already track actual usage, so this is a policy change, not a storage-format change.
+### 2. Alternating two conversations with one slot never spills
 
-8. Checkpoints are trimmed well for disk size, but the restore path still restores the full image before mounting a checkpoint. Checkpoint-only or streamed restore would avoid loading K/V beyond the mount point.
+In the two-conversation real-history run, `new-disk` had one slot and two conversations. Each request hit the parked conversation in RAM before the outgoing one was parked, so no eviction happened. The arm wrote 5.5 GB at shutdown and restored nothing from disk during the run.
 
-## Changes under consideration
+A disk tier with one slot and N conversations only sees a spill when a request misses and evicts the conversation that was active before it. For the common pattern of two agents taking turns, the disk tier does nothing for throughput.
 
-- Add a streamed disk restore that reads the session file in bounded chunks and writes directly to each stage's device buffers. This is the main fix for high-context restores.
-- Add a streamed or direct spill path for images that do not fit the RAM budget. The existing session writer already accepts per-layer `SessionKvSource` streams.
-- Drop retained K/V and retry the physical admission check before skipping a park or restore.
-- Measure `--no-prefill-borrow` and a smaller `--prefill` chunk. Both reduce host RAM, at some prefill cost.
-- Measure `--resident-budget-gib 28` for both RAM and disk arms. This frees about 8 GiB for the restore path.
-- Make the disk cap `min(configured, free disk - reserve)` and evict by last use rather than spill age.
-- Keep the current 96 GiB disk cap for capacity, but treat it as a cap, not a reservation.
-- For three 100K conversations, 15,360 MiB with 4 slots held all three and restored in 0.6 to 2.3 s. For near-full 240K, one image is about 7.6 to 8.1 GB, so a multi-slot RAM cache cannot hold several. The disk tier matters there, but only if the restore path stops requiring a full host image.
+### 3. Restore admission is per stage, not for the whole image
+
+`ConversationSpillCache::load` calls `session_file_read` for stage 0 and then for each later stage. Each call gets its own `SessionReadLimits`, and each `admit` checks `session_read_peak_bytes` for that stage's file. For 182K, stage 0 is 2.43 GB and stage 1 is 2.79 GB. The refusal line says 2,461 MiB because that is stage 0, not the full restore.
+
+The full host image is 5.97 GB. A check that passes for stage 0 does not reserve the memory for stage 1. The reader can allocate stage 0, then fail on stage 1, clear the image, and fall back. That is a safe failure but a memory spike, and it is not an admission test for the operation as a whole.
+
+A total check before the first read, or a streamed reader, would fix this. With the current format the total is the sum of the stage file sizes plus read overhead, not one stage's peak.
+
+### 4. Restore does not free RAM before allocating
+
+The `spill_limits` admission closure only samples host memory and compares available bytes to the stage peak plus the floor. It does not call `conversations.take_reuse`, and it does not evict parked conversations. The RAM cache may hold one or more images, and the previous restore may have left retained K/V, while the new restore asks for another full image.
+
+At 8 GiB the refusal saw 346 MiB available. At 6 GiB it saw 69 MiB. At 15 GiB under desktop load it saw 1.5 to 2.8 GiB. Evicting one unpinned parked image would have freed about 6 GB, and dropping retained K/V would have freed up to 5.5 GB. The restore path does neither before refusing.
+
+There is a cost to evicting here: each eviction can spill another multi-GB file and add I/O. Dropping retained K/V only costs one recapture later. The policy should try the cheap release first, then evict, then refuse.
+
+### 5. The cache budget is not a restore budget
+
+At 182K one image is 5.97 GB. An 8 GiB cache can hold that image, and a 6 GiB cache can hold it with less than 0.5 GB left. A 15 GiB single-slot cache also holds one. Reducing 15 to 8 or 6 therefore did not free the image; it only reduced the number of images that could be parked. In the 6 and 8 GiB runs, the parked image and the resident expert set still consumed the machine.
+
+The budget cannot make room for a restore. It can only decide whether a parked image stays. The memory that must move is the resident expert set, the prompt borrow, or the restore image itself.
+
+### 6. Retained K/V is admitted by budget only
+
+`ConversationCache::retain` checks `candidate.bytes() <= budget_ - bytes_` and stores the restored K/V for the next park. It does not check host availability. At 15 GiB it can keep about 5.5 GB after a restore when the budget has room, which is useful for the next switch and harmful to the next restore. At 8 GiB, if a parked image already occupies about 6 GB, the same candidate does not fit and is dropped.
+
+A disk restore is a good place to skip retention or to require a physical floor. The next park can capture the K/V again, and a failed restore costs far more than a recapture.
+
+### 7. A RAM restore failure does not fall back to disk
+
+The disk image is chosen only when `spilled.tokens > best_ram` and `spilled.tokens > parked.tokens`. A RAM entry with the same prefix length wins the tie. If that RAM restore later fails validation or transfer, the request errors; it does not try the disk file.
+
+The same shape appears in parking: a RAM entry can win even when the physical gate will refuse it, while a disk file of the same conversation would fit after the RAM entry is dropped. Token count is not a sufficient comparison when the two copies have different memory costs.
+
+The selection should prefer a copy that can be admitted, and a failed RAM restore should retry the disk copy before falling back to the prompt.
+
+### 8. Expert residency and the prompt borrow dominate the machine
+
+The resident set was 33.55 GiB and the prompt path held about 6.98 GiB more in host expert copies. With the desktop workload, peak RSS in the completed 15 GiB runs reached 51 to 53 GB on a 60 GB machine, swap was in use, and one run froze.
+
+`--resident-budget-gib` and `--no-prefill-borrow` are the direct levers for that memory. They are not spill-format changes. A first attempt at the 8 GiB disk arm with `--resident-budget-gib 28 --no-prefill-borrow` exited before READY; the log ends after the profile fill line and has no error. That run says nothing about restore. Isolate the two flags before treating either as a fix.
+
+### 9. Disk policy is FIFO, with no free-space cap or dedupe
+
+`ConversationSpillCache::enforce_budget` evicts the oldest entry by insertion order. `best` does not move a matched entry to the back, so a hit does not refresh it. A hot conversation can be evicted while a cold one stays.
+
+The cap is a fixed byte count. It does not shrink when the filesystem is nearly full, and it does not reserve space for the session files. A write failure drops the spill, which is safe but loses the cache entry.
+
+The sidecar stores every live token id as an int64. At 182K it was 1.38 MB, and 256 entries would be about 350 MB, outside the conversation-cache budget. The index is read at startup and held in memory.
+
+`spill_all` at shutdown writes every parked entry without first checking whether an equivalent disk copy already exists. A restart or a crash can leave two files for the same prefix, and the older one is not removed until budget pressure.
+
+### 10. What holds up
+
+The exact-prefix sidecar, file identity checks, staged files, O_DIRECT writes, checkpoint trim, and take-versus-keep rule are sound. A streamed restore can reuse the existing stage filenames and identity checks; it does not need a new disk format.
+
+## Changes worth making
+
+- Stream the restore. Read each stage in bounded chunks and copy to the device as it is read, instead of materializing the whole `SavedConversation`. This removes the full-image peak and makes the per-stage admission question disappear. It is the main fix for high-context restores.
+- Before a disk read, drop `reuse_` and evict unpinned parked entries until the total read peak plus floor fits. Do this only after the streamed path is not available, because eviction can spill more data.
+- Capture directly to disk when parking is refused for budget or physical RAM. `conversation_snapshot_sources` already streams a `ConversationView` from the device to `session_file_write`, so the outgoing conversation does not need a host image. This is the change that lets the disk tier help the cases it currently cannot reach.
+- Add a physical check to `retain`, or skip retention after a disk restore and on a low-memory host.
+- Prefer an admissible copy when RAM and disk offer the same prefix, and retry the disk copy if a RAM restore fails.
+- Make the disk cap `min(configured, free disk - reserve)`, evict by last use, and promote on a hit.
+- Deduplicate spills by prefix, including the shutdown `spill_all` path.
+- Measure `--no-prefill-borrow` and a smaller `--prefill` chunk separately. Both reduce host RAM; the first 28 GiB attempt did not produce data.
+- Keep 15,360 MiB with 4 slots for three 100K conversations. For near-full 240K, one image is 7.6 to 8.1 GB, so a multi-slot RAM cache cannot hold several. The disk tier matters there, but it needs the capture-to-disk and streamed-restore changes above.
