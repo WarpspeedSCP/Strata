@@ -181,6 +181,23 @@ void test_best_prefers_checkpoint_and_cvec(const fs::path& dir, const SessionFil
           "the live state is not reusable without a next token; a shallower checkpoint is");
 }
 
+void test_image_identity(const fs::path& dir, const SessionFileIdentity& id) {
+    const std::vector<int32_t> ids{81, 82, 83, 84, 85};
+    SavedConversation image = part(ids, 0, 2, 120, {2, 4});
+    image.live.imgs = {{2, 0xabcdef1234567890ull}};
+    for (auto& c : image.checkpoints) c.imgs = image.live.imgs;
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error) && tier.spill(image, error), "spill with an image key");
+    const std::vector<int32_t> prompt{81, 82, 83, 84, 85, 86};
+    const auto same = tier.best(prompt, {{2, 0xabcdef1234567890ull}}, true);
+    check(same && same.tokens == 5 && same.live, "matching image keys reuse the live state");
+    const auto other = tier.best(prompt, {{2, 0xabcdef1234567891ull}}, true);
+    check(!other, "a different image hash refuses the prefix");
+    const auto missing = tier.best(prompt, {}, true);
+    check(!missing, "a cached image in the prefix requires the request's image");
+}
+
 void test_budget_eviction(const fs::path& dir, const SessionFileIdentity& id) {
     ConversationSpillCache tier;
     std::string error;
@@ -266,6 +283,7 @@ int main() {
     const SessionFileIdentity id{0x123456789abcdef0ull, 0x0fedcba987654321ull};
     test_round_trip_and_reindex(root / "round", id);
     test_best_prefers_checkpoint_and_cvec(root / "best", id);
+    test_image_identity(root / "images", id);
     test_budget_eviction(root / "budget", id);
     test_trim(root / "trim", id);
     test_cache_callback(root / "callback", id);
