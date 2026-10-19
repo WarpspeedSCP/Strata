@@ -23,6 +23,12 @@ bool conversation_kv_capture_bytes(const ConversationKv& image, const QsaState& 
 // No CUDA calls or destination writes. Used for whole-session prevalidation.
 bool conversation_kv_validate(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                               int64_t upto, bool include_index, std::string& error);
+bool conversation_kv_source_validate(const SessionKvSource& source, const QsaState& state,
+                                     const ModelGeometry& g, int64_t upto, bool include_index,
+                                     std::string& error);
+bool conversation_kv_restore_stream(const SessionKvSource& source, const QsaState& state,
+                                    const ModelGeometry& g, int64_t upto, bool include_index,
+                                    std::string& error);
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
 // conversation_kv_save(from) + conversation_kv_restore(to) without a host image, for two states of the same layout.
@@ -111,6 +117,10 @@ bool conversation_snapshot_sources(SavedConversation& meta, std::vector<SessionK
                                    const ModelGeometry& g, const QsaState* draft, std::string& error);
 bool conversation_snapshot_validate(const SavedConversation& image, const SessionState& session,
                                     const ModelGeometry& g, const QsaState& draft, std::string& error);
+// The metadata checks of conversation_snapshot_validate, without inspecting image.kv.  Used by a streamed restore
+// after session_file_verify returned the metadata and one header per K/V layer.
+bool conversation_snapshot_validate_meta(const SavedConversation& image, const SessionState& session,
+                                         const ModelGeometry& g, std::string& error);
 enum class ConversationRestore { restored, invalid, transfer_failed };
 // Invalid images are rejected before any CUDA call/write. Transfer failure may
 // leave partial state: caller MUST NOT continue inference from that session.

@@ -187,6 +187,20 @@ void full_session(int fmt, int mode, int experts) {
         check(!conversation_snapshot_sources(meta,sources,none,ss,g,draft.state,err),"empty session refused");
     }
     check(a.live.dead!=b.live.dead,"different opening-state spare keys in regression fixture");
+    {
+        SavedConversation meta_only=a;
+        meta_only.kv.clear();
+        check(conversation_snapshot_validate_meta(meta_only,ss,g,err),"metadata validates without K/V");
+        auto bad_range=meta_only;
+        ++bad_range.layer_hi;
+        check(!conversation_snapshot_validate_meta(bad_range,ss,g,err),"metadata rejects another layer range");
+        auto staged=meta_only;
+        staged.checkpoints[0].stage_parts.push_back(ConversationCheckpoint{});
+        check(!conversation_snapshot_validate_meta(staged,ss,g,err),"metadata rejects a staged checkpoint");
+        auto no_ids=meta_only;
+        no_ids.live.ids.clear();
+        check(!conversation_snapshot_validate_meta(no_ids,ss,g,err),"metadata rejects an empty live id list");
+    }
     auto bad=a; bad.kv.back().k.pop_back();
     check(conversation_snapshot_restore(bad,ss,g,draft.state,err)==ConversationRestore::invalid,
           "reject invalid late draft before any main-layer write");
@@ -368,6 +382,45 @@ int main() {
                 }
                 SessionKvSource none;
                 check(!conversation_kv_source(none,f.state,f.g,-1,index,err),"K/V source rejects an invalid extent");
+            }
+            {
+                // the same image bytes restored through the bounded stream path
+                SessionKvSource image;
+                image.format=a.format; image.cells=a.cells; image.heads=a.heads; image.head_dim=a.head_dim;
+                image.page_size=a.page_size; image.pooled_rows=a.pooled_rows; image.idx_dim=a.idx_dim;
+                const std::array<const ConversationBuffer*,5> parts={&a.k,&a.v,&a.k_scale,&a.v_scale,&a.pooled};
+                for (size_t i=0;i<5;++i) image.sizes[i]=parts[i]->size();
+                image.read=[parts](size_t part,size_t offset,void* dst,size_t n) {
+                    return parts[part]->read(static_cast<uint8_t*>(dst),offset,n);
+                };
+                image.error=[] { return std::string(); };
+                check(conversation_kv_source_validate(image,f.state,f.g,upto,index,err),
+                      "streamed source validates");
+                auto bad_geometry=image;
+                ++bad_geometry.cells;
+                check(!conversation_kv_source_validate(bad_geometry,f.state,f.g,upto,index,err),
+                      "streamed source rejects another geometry");
+                auto bad_size=image;
+                ++bad_size.sizes[0];
+                check(!conversation_kv_source_validate(bad_size,f.state,f.g,upto,index,err),
+                      "streamed source rejects another part size");
+                f.fill(91);
+                check(conversation_kv_restore_stream(image,f.state,f.g,upto,index,err),
+                      "streamed restore succeeds");
+                cuda_check(cudaDeviceSynchronize());
+                ConversationKv streamed;
+                check(conversation_kv_save(streamed,f.state,f.g,upto,index,err),"read back streamed restore");
+                check(equal(a,streamed),"streamed restore is byte-exact");
+                SessionKvSource failing=image;
+                failing.read=[parts](size_t part,size_t offset,void* dst,size_t n) {
+                    if (part == 1) return false;
+                    return parts[part]->read(static_cast<uint8_t*>(dst),offset,n);
+                };
+                failing.error=[] { return std::string("test stream read failed"); };
+                check(!conversation_kv_restore_stream(failing,f.state,f.g,upto,index,err),
+                      "streamed restore reports a source read failure");
+                check(err.find("test stream read failed") != std::string::npos,
+                      "streamed restore keeps the source error");
             }
             if (mode==1) {
                 std::vector<int32_t> table((size_t)f.state.n_pages);

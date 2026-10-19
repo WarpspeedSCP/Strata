@@ -8,6 +8,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <new>
 
 namespace strata::core {
 namespace {
@@ -249,6 +250,61 @@ bool conversation_kv_copy(const QsaState& from, const QsaState& to, const ModelG
         if (e != cudaSuccess) { error = std::string("conversation snapshot direct copy: ") + cudaGetErrorString(e); return false; }
     }
     return refresh_residency(to, g, upto, error);
+}
+
+bool conversation_kv_source_validate(const SessionKvSource& source, const QsaState& st, const ModelGeometry& g,
+                                     int64_t upto, bool index, std::string& error) {
+    Layout l{};
+    if (!layout(st, g, upto, index, l, error)) return false;
+    if (!valid(st, l, upto, error)) return false;
+    const std::array<size_t,5> sizes = {l.data, l.value_data, l.scales, l.value_scales, l.pooled};
+    if (source.format != l.format || source.cells != l.cells || source.heads != g.n_head_kv ||
+        source.head_dim != g.head_dim || source.page_size != l.page_size ||
+        source.pooled_rows != l.pooled_rows || source.idx_dim != g.idx_key_dim) {
+        error = "conversation snapshot: incompatible K/V geometry";
+        return false;
+    }
+    if (source.sizes != sizes) { error = "conversation snapshot: invalid K/V payload size"; return false; }
+    const auto dst = pools(st);
+    for (size_t i = 0; i < sizes.size(); ++i)
+        if (sizes[i] && !dst[i]) { error = "conversation snapshot: missing target state buffer"; return false; }
+    return true;
+}
+
+bool conversation_kv_restore_stream(const SessionKvSource& source, const QsaState& st, const ModelGeometry& g,
+                                    int64_t upto, bool index, std::string& error) {
+    if (!conversation_kv_source_validate(source, st, g, upto, index, error)) return false;
+    if (!source.read) { error = "conversation snapshot: missing K/V source reader"; return false; }
+    std::vector<uint8_t> buffer;
+    try {
+        buffer.resize(16u << 20);
+    } catch (const std::bad_alloc&) {
+        error = "conversation snapshot: out of memory for the K/V stream buffer";
+        return false;
+    }
+    const auto dst = pools(st);
+    for (size_t part = 0; part < 5; ++part) {
+        const size_t size = source.sizes[part];
+        if (size == 0) {
+            if (!source.read(part, 0, nullptr, 0)) {
+                const std::string why = source.error ? source.error() : std::string();
+                error = why.empty() ? "conversation snapshot: streamed K/V read failed" : why;
+                return false;
+            }
+            continue;
+        }
+        for (size_t offset = 0; offset < size;) {
+            const size_t n = std::min(buffer.size(), size - offset);
+            if (!source.read(part, offset, buffer.data(), n)) {
+                const std::string why = source.error ? source.error() : std::string();
+                error = why.empty() ? "conversation snapshot: streamed K/V read failed" : why;
+                return false;
+            }
+            if (!transfer(static_cast<uint8_t*>(dst[part]) + offset, buffer.data(), n, error)) return false;
+            offset += n;
+        }
+    }
+    return refresh_residency(st, g, upto, error);
 }
 
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, const ModelGeometry& g,
