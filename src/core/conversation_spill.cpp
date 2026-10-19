@@ -344,7 +344,8 @@ bool ConversationSpillCache::open(const std::filesystem::path& directory, Sessio
                 !std::filesystem::is_regular_file(status)) continue;
             const std::filesystem::path meta = directory_ / (base_name(it->path()) + ".meta");
             std::error_code sec;
-            if (std::filesystem::is_regular_file(meta, sec) && !sec) continue;
+            const auto meta_status = std::filesystem::symlink_status(meta, sec);
+            if (!sec && std::filesystem::is_regular_file(meta_status)) continue;
             std::filesystem::remove(it->path(), ec);
             if (!ec) ++stale;
             ec.clear();
