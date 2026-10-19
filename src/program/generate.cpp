@@ -12161,80 +12161,107 @@ int main(int argc, char** argv) {
             strata::core::ConversationSpillMatch spilled;
             if (conversation_spill.enabled()) spilled = conversation_spill.best(ids, req_imgs, want_cvec);
             const int64_t best_ram = std::max(resume, slot_tokens);
+            auto spill_stage_state = [&](size_t k) -> strata::core::SessionState* {
+                return k == 0 ? &ss : &stages[k - 1]->ss;
+            };
+            auto spill_stage_draft = [&](size_t k) -> const strata::core::QsaState* {
+                if (k == 0) return use_mtp && (stages.empty() || mtp_first) ? &mtp.kv_state() : nullptr;
+                return use_mtp && !mtp_first && k == stages.size() ? &mtp.kv_state() : nullptr;
+            };
             std::optional<strata::core::SavedConversation> incoming;
-            bool borrow = false, incoming_from_disk = false, incoming_live = false, spill_take = false;
+            bool borrow = false, incoming_live = false, spill_take = false, streamed_disk = false;
+            std::vector<strata::core::ConversationSpillStage> spill_stages;
+            std::vector<strata::core::SessionReadLimits> spilled_limits;
             int64_t incoming_tokens = 0;
             bool disk_chosen = false;
-            Clock::time_point disk_t0{};
+            struct SpillRestoreGuard {
+                strata::core::ConversationSpillCache* cache = nullptr;
+                ~SpillRestoreGuard() { if (cache) cache->unguard(); }
+            } spill_guard;
             if (spilled.tokens > best_ram && spilled.tokens > parked.tokens) {
-                std::vector<strata::core::SessionReadLimits> limits;
                 std::string why;
-                if (!spill_limits(limits, why)) {
+                if (!spill_limits(spilled_limits, why)) {
                     std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching spilled "
                                  "conversation (%s); keeping it\n", why.c_str());
                 } else {
-                    const uint64_t total_peak = spilled.read_peak ? spilled.read_peak
-                                                                  : strata::core::session_read_peak_bytes(
-                                                                        spilled.file_bytes);
-                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
-                    auto admit_total = [&](std::string& why) {
-                        const auto mem = strata::core::sample_host_memory();
-                        const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available)
-                                                                  : std::nullopt;
-                        if (strata::core::conversation_memory_admit(avail, total_peak, floor)) return true;
-                        why = "not enough RAM to read a spilled conversation (" +
-                              std::to_string(total_peak >> 20) + " MiB plus the floor needed)";
+                    auto confirmed = [&](const strata::core::SavedConversation& loaded, int64_t want) {
+                        if ((int64_t) loaded.live.ids.size() == want)
+                            return strata::core::conversation_prefix_at(loaded.live, ids, req_imgs,
+                                                                        (size_t) want) == want;
+                        for (const auto& c : loaded.checkpoints)
+                            if ((int64_t) c.ids.size() == want)
+                                return strata::core::conversation_prefix_at(c, ids, req_imgs,
+                                                                            (size_t) want) == want;
                         return false;
                     };
-                    if (!admit_total(why)) {
-                        auto released = conversations.take_reuse();   // drop the retained K/V before the read
-                        (void) released;
-                        size_t evicted = 0;
-                        while (!admit_total(why) && evicted < conversations.slots() && conversations.evict_oldest())
-                            ++evicted;
-                        if (evicted)
-                            std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s "
-                                         "to admit a disk restore (%llu MiB plus %lld MiB floor)\n", evicted,
-                                         evicted == 1 ? "" : "s", (unsigned long long) (total_peak >> 20),
-                                         (long long) o.conversation_cache_min_free_mib);
-                    }
-                    if (!admit_total(why)) {
-                        std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching spilled "
-                                     "conversation (%s); keeping it\n", why.c_str());
+                    std::string load_error;
+                    if (!conversation_spill.prepare_stream(spilled.path, spilled_limits, spill_stages, load_error)) {
+                        std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching "
+                                     "spilled conversation (%s); keeping it\n", load_error.c_str());
                     } else {
-                        for (auto& l : limits) l.admit = {};   // the total check above covers the whole read
-                        strata::core::SavedConversation image;
-                        std::string load_error;
-                        const auto t0 = Clock::now();
-                        if (!conversation_spill.load(spilled.path, image, limits, load_error)) {
-                            std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching "
-                                         "spilled conversation (%s); keeping it\n", load_error.c_str());
-                        } else {
-                            auto confirmed = [&](const strata::core::SavedConversation& loaded, int64_t want) {
-                                if ((int64_t) loaded.live.ids.size() == want)
-                                    return strata::core::conversation_prefix_at(loaded.live, ids, req_imgs,
-                                                                                (size_t) want) == want;
-                                for (const auto& c : loaded.checkpoints)
-                                    if ((int64_t) c.ids.size() == want)
-                                        return strata::core::conversation_prefix_at(c, ids, req_imgs,
-                                                                                    (size_t) want) == want;
-                                return false;
-                            };
-                            if (!confirmed(image, spilled.tokens)) {
-                                std::string erase_error;
-                                conversation_spill.erase(spilled.path, erase_error);
-                                std::fprintf(stderr, "strata serve: conversation cache disk: discarding a spilled "
-                                             "conversation whose sidecar and file disagree%s\n",
-                                             erase_error.empty() ? "" : (" (" + erase_error + ")").c_str());
-                            } else {
-                                incoming.emplace(std::move(image));
-                                incoming_from_disk = true;
-                                incoming_tokens = spilled.tokens;
-                                incoming_live = spilled.live;
-                                spill_take = spilled.live || spilled.pinned || spilled.tokens >= spilled.deepest;
-                                disk_chosen = true;
-                                disk_t0 = t0;
+                        bool valid = spill_stages.size() == 1 + stages.size();
+                        const auto& first = spill_stages[0].meta;
+                        for (size_t k = 0; valid && k < spill_stages.size(); ++k) {
+                            const auto& m = spill_stages[k].meta;
+                            if (m.live.ids != first.live.ids || m.live.imgs != first.live.imgs ||
+                                m.cvec != first.cvec || m.checkpoints.size() != first.checkpoints.size()) {
+                                valid = false;
+                                break;
                             }
+                            for (size_t i = 0; i < m.checkpoints.size(); ++i) {
+                                if (m.checkpoints[i].ids.size() != first.checkpoints[i].ids.size() ||
+                                    m.checkpoints[i].pinned != first.checkpoints[i].pinned) {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                        }
+                        std::string verify_error;
+                        for (size_t k = 0; valid && k < spill_stages.size(); ++k) {
+                            strata::core::SessionState* target = spill_stage_state(k);
+                            const strata::core::QsaState* draft = spill_stage_draft(k);
+                            const auto& meta = spill_stages[k].meta;
+                            if (!strata::core::conversation_snapshot_validate_meta(meta, *target, g, verify_error)) {
+                                valid = false;
+                                break;
+                            }
+                            const size_t owned = size_t(std::max<int64_t>(target->qsa_alloc, 0));
+                            const size_t expected_layers = owned + (draft != nullptr ? 1 : 0);
+                            if (spill_stages[k].headers.size() != expected_layers) {
+                                valid = false;
+                                break;
+                            }
+                            const int64_t upto = (int64_t) meta.live.ids.size();
+                            for (size_t h = 0; h < owned; ++h) {
+                                if (!strata::core::conversation_kv_source_validate(
+                                        spill_stages[k].headers[h],
+                                        target->qsa_states[(size_t) target->qsa_ord0 + h], g, upto, true,
+                                        verify_error)) {
+                                    valid = false;
+                                    break;
+                                }
+                            }
+                            if (valid && draft != nullptr &&
+                                !strata::core::conversation_kv_source_validate(spill_stages[k].headers[owned],
+                                                                               *draft, g, upto, false,
+                                                                               verify_error)) {
+                                valid = false;
+                            }
+                        }
+                        if (!valid || !confirmed(first, spilled.tokens)) {
+                            std::string erase_error;
+                            conversation_spill.erase(spilled.path, erase_error);
+                            std::fprintf(stderr, "strata serve: conversation cache disk: discarding a spilled "
+                                         "conversation whose sidecar and file disagree%s\n",
+                                         erase_error.empty() ? "" : (" (" + erase_error + ")").c_str());
+                        } else {
+                            streamed_disk = true;
+                            incoming_tokens = spilled.tokens;
+                            incoming_live = spilled.live;
+                            spill_take = spilled.live || spilled.pinned || spilled.tokens >= spilled.deepest;
+                            disk_chosen = true;
+                            spill_guard.cache = &conversation_spill;
+                            conversation_spill.guard(spilled.path);
                         }
                     }
                 }
@@ -12252,7 +12279,7 @@ int main(int argc, char** argv) {
                     incoming_live = parked.live;
                 }
             }
-            if (incoming || borrow) slot_source = -1;
+            if (incoming || borrow || streamed_disk) slot_source = -1;
             // Reject the entire image before parking/overwriting the outgoing
             // state. Invalid entries can safely fall back to its existing prefix.
             if (incoming && incoming->stage_images.size() != stages.size()) {
@@ -12294,8 +12321,8 @@ int main(int argc, char** argv) {
             // dozen tokens, cheaper to read than the prefix's whole K/V is to copy to the host - so it is not parked:
             // N queries keep one prefix.  A request without pin=, or one that resumes anywhere else, parks as before.
             bool pin_sibling = false;
-            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && slot_source < 0 &&
-                resume == req_pin && live_ok)
+            if (req_pin > 0 && req_ckpt && o.prompt_cache >= 3 && !from_live && !incoming && !streamed_disk &&
+                slot_source < 0 && resume == req_pin && live_ok)
                 for (const ConvCheckpoint& c : checks)
                     if ((int64_t) c.ids.size() == resume && c.pinned) pin_sibling = true;
             // --conversation-cache-park-gain N: a park now would supersede the entry parked_prefix_tokens() reports (the copy
@@ -12329,7 +12356,7 @@ int main(int argc, char** argv) {
                         return 1;
                     }
                 }
-            } else if ((!from_live || incoming || slot_source >= 0) && !pin_sibling && park_worth &&
+            } else if ((!from_live || incoming || streamed_disk || slot_source >= 0) && !pin_sibling && park_worth &&
                        !park_current(incoming ? incoming->bytes() : 0)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -12388,7 +12415,10 @@ int main(int argc, char** argv) {
                 }
             }
             // the elastic K/V: a parked conversation is restored whole, and it may be longer than this prompt
-            if (incoming && !kvg_ensure((int64_t) incoming->live.ids.size() + 256, kv_quiesce)) {
+            const int64_t restore_tokens =
+                incoming ? (int64_t) incoming->live.ids.size()
+                         : streamed_disk ? (int64_t) spill_stages[0].meta.live.ids.size() : 0;
+            if ((incoming || streamed_disk) && !kvg_ensure(restore_tokens + 256, kv_quiesce)) {
                 std::printf("ERR the K/V cannot grow to the parked conversation: no VRAM is left\n");
                 return 1;
             }
@@ -12468,7 +12498,7 @@ int main(int argc, char** argv) {
                 cvec_cached = incoming->cvec;
                 resume = incoming_tokens;
                 from_live = incoming_live;
-                if (!incoming_from_disk && std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
+                if (std::getenv("STRATA_SNAPSHOT_FULL_CAPTURE") == nullptr) {
                     std::vector<std::vector<strata::core::ConversationKv>> stage_kv;   // every stage's, for its next park
                     for (auto& si : incoming->stage_images) stage_kv.push_back(std::move(si.kv));
                     conversations.retain(std::move(incoming->kv), int64_t(live.size()), std::move(stage_kv));
@@ -12479,20 +12509,79 @@ int main(int argc, char** argv) {
                              (long long) resume, from_live ? "live" : "checkpoint",
                              std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes());
-                if (incoming_from_disk) {
-                    if (spill_take) {
-                        std::string erase_error;
-                        if (!conversation_spill.erase(spilled.path, erase_error))
-                            std::fprintf(stderr, "strata serve: conversation cache disk: could not remove the "
-                                         "restored file (%s)\n", erase_error.c_str());
-                    }
-                    std::fprintf(stderr, "strata serve: conversation cache disk: restored %lld tokens from disk "
-                                 "in %.1f ms; %s; disk=%zu files %llu MiB\n", (long long) resume,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - disk_t0).count(),
-                                 spill_take ? "taken" : "kept as a shared-prefix donor",
-                                 conversation_spill.size(),
-                                 (unsigned long long) (conversation_spill.bytes() >> 20));
+            } else if (streamed_disk) {
+                const auto t0 = Clock::now();
+                strata::core::ConversationCheckpointSplit cs;
+                std::string stream_error;
+                const bool streamed_ok = conversation_spill.load_stream(
+                    spilled.path, spill_stages, spilled_limits,
+                    [&](size_t k, size_t layer, const strata::core::SessionKvSource& src) {
+                        strata::core::SessionState* target = spill_stage_state(k);
+                        std::optional<strata::core::OnDevice> on;
+                        if (k > 0) on.emplace(stages[k - 1]->dev);
+                        const strata::core::QsaState* draft = spill_stage_draft(k);
+                        const size_t owned = size_t(std::max<int64_t>(target->qsa_alloc, 0));
+                        const int64_t upto = (int64_t) spill_stages[k].meta.live.ids.size();
+                        if (layer < owned)
+                            return strata::core::conversation_kv_restore_stream(
+                                src, target->qsa_states[(size_t) target->qsa_ord0 + layer], g, upto, true,
+                                stream_error);
+                        if (draft != nullptr && layer == owned)
+                            return strata::core::conversation_kv_restore_stream(src, *draft, g, upto, false,
+                                                                                stream_error);
+                        stream_error = "streamed spill has an unexpected draft layer";
+                        return false;
+                    },
+                    [&](size_t k, strata::core::ConversationSpillStage& st) {
+                        std::optional<strata::core::OnDevice> on;
+                        if (k > 0) on.emplace(stages[k - 1]->dev);
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            stream_error = "stage sync failed";
+                            return false;
+                        }
+                        strata::core::SessionState* target = spill_stage_state(k);
+                        if (!strata::core::conversation_checkpoint_restore(st.meta.live, *target, g, stream_error))
+                            return false;
+                        if (cudaDeviceSynchronize() != cudaSuccess) {
+                            stream_error = "stage sync failed";
+                            return false;
+                        }
+                        if (k == 0) {
+                            cs.stage0 = std::move(st.meta.checkpoints);
+                        } else {
+                            cs.parts.push_back(std::move(st.meta.checkpoints));
+                        }
+                        return true;
+                    }, stream_error);
+                if (!streamed_ok) {
+                    std::printf("ERR restoring streamed parked conversation: %s\n", stream_error.c_str());
+                    return 1;
                 }
+                live = std::move(spill_stages[0].meta.live.ids);
+                live_imgs = std::move(spill_stages[0].meta.live.imgs);
+                cvec_cached = spill_stages[0].meta.cvec;
+                if (!strata::core::conversation_checkpoints_merge(std::move(cs), checks)) checks.clear();
+                resume = incoming_tokens;
+                from_live = incoming_live;
+                lent_slot = -1;
+                std::fprintf(stderr, "strata serve: conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu\n",
+                             (long long) resume, from_live ? "live" : "checkpoint",
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             conversations.size(), conversations.bytes());
+                if (spill_take) {
+                    std::string erase_error;
+                    if (!conversation_spill.erase(spilled.path, erase_error))
+                        std::fprintf(stderr, "strata serve: conversation cache disk: could not remove the restored file (%s)\n",
+                                     erase_error.c_str());
+                }
+                std::fprintf(stderr, "strata serve: conversation cache disk: streamed %lld tokens from disk in %.1f ms; %s; "
+                             "disk=%zu files %llu MiB\n", (long long) resume,
+                             std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
+                             spill_take ? "taken" : "kept as a shared-prefix donor",
+                             conversation_spill.size(),
+                             (unsigned long long) (conversation_spill.bytes() >> 20));
+                spill_guard.cache = nullptr;
+                conversation_spill.unguard();
             }
             if (want_cvec != cvec_cached) {
                 live_ok = false;
