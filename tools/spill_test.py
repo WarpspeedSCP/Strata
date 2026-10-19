@@ -116,7 +116,7 @@ def main():
         shutil.rmtree(spill_dir, ignore_errors=True)
 
     spilled = re.findall(r"conversation cache disk: spilled \d+ tokens[^\n]*", disk_log)
-    restored = re.findall(r"conversation cache disk: restored \d+ tokens from disk[^\n]*", disk_log)
+    restored = re.findall(r"conversation cache disk: (?:streamed|restored) \d+ tokens from disk[^\n]*", disk_log)
     print(f"reference: reused={reused_of(ref_done)}")
     print(f"disk:      reused={reused_of(disk_done)} follow-up {disk_s:.2f} s")
     print("spill lines:", spilled[-1:] or "none")

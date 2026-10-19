@@ -147,7 +147,7 @@ def run_arm(name, exe, cfg, args, tok, prompts, max_new, spill_dir):
         "log_path": str(log_path), "vmhwm_kb": hwm, "mem_available_before_kb": before_kb,
         "mem_available_after_kb": mem_available_kb(), "disk_bytes": dir_bytes(spill_dir),
         "spills": len(re.findall(r"conversation cache disk: spilled ", log)),
-        "disk_restores": len(re.findall(r"conversation cache disk: restored .* from disk", log)),
+        "disk_restores": len(re.findall(r"conversation cache disk: (?:streamed|restored) .* from disk", log)),
         "ram_parked": len(re.findall(r"conversation cache: parked ", log)),
         "ram_restores": len(re.findall(r"conversation cache: restored ", log)),
     }
