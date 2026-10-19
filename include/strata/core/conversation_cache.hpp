@@ -301,6 +301,17 @@ public:
         return best;
     }
 
+    /// Every token sequence a prompt could continue from here: each parked conversation's live ids and each of its
+    /// checkpoints'.  Read-only, for the request-priority query (`TIER` in generate.cpp): what the cache keeps,
+    /// parks or evicts never depends on who asks, so this walk cannot change a restore decision or an LRU stamp.
+    template<class F>
+    void for_each_prefix(F&& f) const {
+        for (const auto& e : entries_) {
+            f(e.live.ids);
+            for (const auto& c : e.checkpoints) f(c.ids);
+        }
+    }
+
     SavedConversation take(size_t index) {
         SavedConversation out = std::move(entries_.at(index));
         bytes_ -= out.bytes();

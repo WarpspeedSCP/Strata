@@ -31,6 +31,7 @@
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
 #include "strata/core/pinned.hpp"
+#include "strata/core/priority.hpp"
 #include "strata/core/remote_experts.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/peer_experts.hpp"
@@ -10829,6 +10830,52 @@ int main(int argc, char** argv) {
             ConvCheckpoint::PromptPlan partial_plan;   ///< --prefill-pipe: the segment it stopped in, read on in its chunks
         };
         std::vector<BSlot> bs((size_t) std::max(o.batch, 0));
+        // ---- TIER <seq> <probes...>: the server's prompt-priority question, read-only.  Each probe is a
+        // "<tokens>:<hash>" boundary of the request's prompt (strata/core/priority.hpp); the engine says which class
+        // it knows a conversation with that prefix by: 2 = the live session, 1 = a batch slot's held tokens or
+        // checkpoints, or a parked conversation in RAM, 0 = nothing it holds (a disk sidecar is not walked: a restore
+        // from disk reads its bytes anyway).  It changes no state - no restore, no park, no eviction, no LRU stamp -
+        // so a request may ask before it queues, and a prompt read in progress may answer it between chunks.
+        auto answer_tier = [&](const std::string& line) {
+            char* end = nullptr;
+            const long seq = std::strtol(line.c_str() + 5, &end, 10);
+            if (end == line.c_str() + 5) return;
+            const long n = std::strtol(end, &end, 10);
+            std::vector<std::pair<size_t, uint64_t>> probes;
+            for (long i = 0; i < n; ++i) {
+                while (*end == ' ') ++end;
+                const size_t len = (size_t) std::strtoull(end, &end, 10);
+                if (*end != ':') { probes.clear(); break; }
+                const uint64_t hash = std::strtoull(end + 1, &end, 16);
+                probes.emplace_back(len, hash);
+            }
+            // a candidate is matched at the longest probe boundary its own length reaches (capped at the key length)
+            auto matches = [&](const std::vector<int32_t>& ids) {
+                size_t len = std::min<size_t>(ids.size(), strata::core::kPriorityKeyTokens);
+                len = (len / strata::core::kPriorityProbeStep) * strata::core::kPriorityProbeStep;
+                if (!len) return false;
+                for (const auto& p : probes)
+                    if (p.first == len) return strata::core::priority_token_hash(ids.data(), len) == p.second;
+                return false;
+            };
+            int cls = 0;
+            if (live_ok && matches(live)) {
+                cls = 2;
+            } else {
+                for (const BSlot& b : bs) {
+                    if (matches(b.ids)) { cls = 1; break; }
+                    bool held = false;
+                    for (const auto& c : b.checks)
+                        if (matches(c.ids)) { held = true; break; }
+                    if (held) { cls = 1; break; }
+                }
+                if (!cls) conversations.for_each_prefix([&](const std::vector<int32_t>& ids) {
+                    if (matches(ids)) cls = 1;
+                });
+            }
+            std::printf("TIER %ld %d\n", seq, cls);
+            std::fflush(stdout);
+        };
         // timing of the batch windows since the slots were last all idle (one stderr line then)
         double bt_run = 0, bt_commit = 0, bt_emit = 0;
         double bt_wait0 = 0, bt_pool0 = 0;
@@ -11439,6 +11486,10 @@ int main(int argc, char** argv) {
                 else vram_command(line, verr);
                 if (!verr.empty()) std::printf("ERR %s\n", verr.c_str());
                 std::fflush(stdout);
+                continue;
+            }
+            if (line.rfind("TIER ", 0) == 0) {   // the server's priority question: state only read, no request
+                answer_tier(line);
                 continue;
             }
             // a command may touch the expert cache (a request lends slots, a K/V growth moves them, a session restore
@@ -13407,6 +13458,11 @@ int main(int argc, char** argv) {
                                 } else if (it->rfind("BYIELD ", 0) == 0 && want_yield.load() < 0) {
                                     want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);
                                     it = in_lines.erase(it);
+                                } else if (it->rfind("TIER ", 0) == 0) {
+                                    // the waiting live request's priority question: answered here, between the chunks
+                                    // of a read that holds the main loop for minutes
+                                    answer_tier(*it);
+                                    it = in_lines.erase(it);
                                 } else {
                                     ++it;
                                 }
@@ -13534,6 +13590,10 @@ int main(int argc, char** argv) {
                                 it = in_lines.erase(it);
                             } else if (it->rfind("BYIELD ", 0) == 0) {
                                 ys = std::atoi(it->c_str() + 7);
+                                it = in_lines.erase(it);
+                            } else if (it->rfind("TIER ", 0) == 0) {
+                                // the waiting live request's priority question, answered between two pieces of this read
+                                answer_tier(*it);
                                 it = in_lines.erase(it);
                             } else {
                                 ++it;

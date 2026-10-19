@@ -565,5 +565,18 @@ int main() {
         check(tiny.put(std::move(p2)), "a pinned one fits an empty cache");
         check(!tiny.put(image({7,8,9})) && tiny.size() == 1, "nothing else fits beside it: parking is refused, the pin stays");
     }
+    {   // for_each_prefix: the TIER query's walk sees exactly the parked conversations' live ids and their checkpoints
+        ConversationCache cache(1 << 20, 2);
+        auto one = image({1,2,3});
+        one.checkpoints.push_back(ConversationCheckpoint{});
+        one.checkpoints.back().ids = {1,2};
+        one.checkpoints.back().gdn.resize(64, 3);
+        check(cache.put(std::move(one)), "the conversation parks");
+        std::vector<std::vector<int32_t>> seen;
+        cache.for_each_prefix([&](const std::vector<int32_t>& ids) { seen.push_back(ids); });
+        check(seen.size() == 2 && seen[0] == std::vector<int32_t>({1,2,3}) && seen[1] == std::vector<int32_t>({1,2}),
+              "for_each_prefix visits the live ids and the checkpoints, in entry order");
+        check(cache.size() == 1 && cache.bytes() > 0, "for_each_prefix leaves the cache as it was");
+    }
     std::printf("conversation_cache_test: %d checks passed\n", checks);
 }
