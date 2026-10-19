@@ -321,6 +321,7 @@ bool ConversationSpillCache::open(const std::filesystem::path& directory, Sessio
     bytes_ = 0;
     serial_ = 0;
     clock_ = 0;
+    guard_path_.clear();
     directory_ = directory;
     identity_ = identity;
     budget_ = budget_bytes;
@@ -460,6 +461,70 @@ bool ConversationSpillCache::load(const std::string& path, SavedConversation& im
     } catch (const std::bad_alloc&) {
         image = {};
         error = "not enough RAM to read a spilled conversation";
+        return false;
+    }
+}
+
+bool ConversationSpillCache::prepare_stream(const std::string& path, const std::vector<SessionReadLimits>& limits,
+                                            std::vector<ConversationSpillStage>& stages, std::string& error) {
+    stages.clear();
+    if (!enabled_) { error = "spill cache is disabled"; return false; }
+    auto found = std::find_if(entries_.begin(), entries_.end(),
+                              [&](const Entry& entry) { return entry.session_path() == path; });
+    if (found == entries_.end()) { error = "spill entry is gone"; return false; }
+    if (limits.size() != found->stages) { error = "spill entry has a different stage count"; return false; }
+    uint64_t total = 0;
+    for (const auto& l : limits) {
+        const uint64_t n = session_stream_read_peak_bytes(l);
+        total = total > UINT64_MAX - n ? UINT64_MAX : total + n;
+    }
+    if (limits[0].admit) {
+        std::string why;
+        if (!limits[0].admit(total, why)) { error = why; return false; }
+    }
+    try {
+        stages.resize((size_t) found->stages);
+        for (size_t k = 0; k < stages.size(); ++k) {
+            if (!session_file_verify(found->stage_path(k), identity_, limits[k], stages[k].meta,
+                                     stages[k].headers, error)) {
+                stages.clear();
+                return false;
+            }
+        }
+        return true;
+    } catch (const std::bad_alloc&) {
+        stages.clear();
+        error = "not enough RAM to verify a spilled conversation";
+        return false;
+    }
+}
+
+bool ConversationSpillCache::load_stream(const std::string& path, std::vector<ConversationSpillStage>& stages,
+                                         const std::vector<SessionReadLimits>& limits,
+                                         const std::function<bool(size_t stage, size_t layer, const SessionKvSource&)>& kv,
+                                         const std::function<bool(size_t stage, ConversationSpillStage&)>& done,
+                                         std::string& error) {
+    if (!enabled_) { error = "spill cache is disabled"; return false; }
+    auto found = std::find_if(entries_.begin(), entries_.end(),
+                              [&](const Entry& entry) { return entry.session_path() == path; });
+    if (found == entries_.end()) { error = "spill entry is gone"; return false; }
+    if (limits.size() != found->stages) { error = "spill entry has a different stage count"; return false; }
+    if (stages.size() != found->stages) { error = "streamed spill has a different stage count"; return false; }
+    try {
+        for (size_t k = 0; k < stages.size(); ++k) {
+            if (!session_file_stream(found->stage_path(k), identity_, limits[k], stages[k].headers,
+                                     [&](size_t layer, const SessionKvSource& source) {
+                                         return kv(k, layer, source);
+                                     }, error)) return false;
+            if (!done(k, stages[k])) {
+                if (error.empty()) error = "streamed spill restore stopped";
+                return false;
+            }
+        }
+        found->last_used = ++clock_;
+        return true;
+    } catch (const std::bad_alloc&) {
+        error = "not enough RAM to stream a spilled conversation";
         return false;
     }
 }
@@ -615,7 +680,8 @@ size_t ConversationSpillCache::drop_superseded(const std::vector<int32_t>& ids,
         bool held = same_saved_prefix(deepest, ids, images);
         for (const auto& checkpoint : checkpoints)
             if (!held && same_saved_prefix(deepest, checkpoint.ids, checkpoint.imgs)) held = true;
-        if (entry.cvec == cvec && deepest != 0 && held && !entry.pinned() && entry.session_path() != keep) {
+        if (entry.cvec == cvec && deepest != 0 && held && !entry.pinned() && entry.session_path() != keep &&
+            entry.session_path() != guard_path_) {
             std::string remove_error;
             remove_entry_files(entry, &remove_error);
             if (!remove_error.empty()) { ++i; continue; }
@@ -636,6 +702,7 @@ void ConversationSpillCache::enforce_budget() {
             uint64_t oldest = std::numeric_limits<uint64_t>::max();
             for (size_t i = 0; i < entries_.size(); ++i) {
                 if ((pass == 0) == entries_[i].pinned()) continue;   // pass 0: ordinary, pass 1: pinned
+                if (entries_[i].session_path() == guard_path_) continue;
                 if (entries_[i].last_used < oldest) {
                     oldest = entries_[i].last_used;
                     victim = i;
@@ -651,6 +718,7 @@ void ConversationSpillCache::enforce_budget() {
                 bool moved = false;
                 for (size_t i = victim + 1; i < entries_.size(); ++i) {
                     if ((pass == 0) == entries_[i].pinned()) continue;
+                    if (entries_[i].session_path() == guard_path_) continue;
                     Entry next = std::move(entries_[i]);
                     std::string next_error;
                     remove_entry_files(next, &next_error);

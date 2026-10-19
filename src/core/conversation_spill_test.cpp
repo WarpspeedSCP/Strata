@@ -68,6 +68,30 @@ SessionKvSource source_from(const ConversationKv& kv) {
     return s;
 }
 
+bool read_source(const SessionKvSource& source, ConversationKv& kv) {
+    kv = {};
+    kv.format = source.format;
+    kv.cells = source.cells;
+    kv.heads = source.heads;
+    kv.head_dim = source.head_dim;
+    kv.page_size = source.page_size;
+    kv.pooled_rows = source.pooled_rows;
+    kv.idx_dim = source.idx_dim;
+    const std::array<ConversationBuffer*, 5> parts = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
+    for (size_t part = 0; part < 5; ++part) {
+        const size_t n = source.sizes[part];
+        if (n == 0) {
+            if (!source.read(part, 0, nullptr, 0)) return false;
+            continue;
+        }
+        parts[part]->resize(n);
+        if (!parts[part]->visit(0, n, [&](uint8_t* p, size_t c, size_t at) {
+                return source.read(part, at, p, c);
+            })) return false;
+    }
+    return true;
+}
+
 ConversationCheckpoint checkpoint(const std::vector<int32_t>& ids, uint8_t seed) {
     ConversationCheckpoint c;
     c.ids = ids;
@@ -321,6 +345,62 @@ void test_source_spill(const fs::path& dir, const SessionFileIdentity& id) {
           "source spill round-trips the streamed K/V");
     check(back.checkpoints.size() == 2 && back.checkpoints[0].pinned && !back.checkpoints[1].pinned,
           "source spill keeps the checkpoint metadata");
+
+    std::vector<ConversationSpillStage> stages;
+    check(tier.prepare_stream(match.path, default_limits(2), stages, error), "prepare a streamed source spill");
+    check(stages.size() == 2 && stages[0].meta.kv.empty() && stages[1].meta.kv.empty(),
+          "prepare returns metadata without K/V for every stage");
+    check(stages[0].meta.live.ids == ids && stages[0].meta.checkpoints.size() == 2,
+          "prepare returns the conversation metadata");
+    check(stages[0].headers.size() == 1 && stages[1].headers.size() == 1,
+          "prepare returns one header per stage layer");
+    const std::array<const ConversationBuffer*, 5> want_parts = {&want0.k, &want0.v, &want0.k_scale,
+                                                                  &want0.v_scale, &want0.pooled};
+    for (size_t i = 0; i < 5; ++i)
+        check(stages[0].headers[0].sizes[i] == want_parts[i]->size(), "prepare header part size");
+
+    std::vector<ConversationKv> streamed;
+    size_t done_count = 0;
+    check(tier.load_stream(match.path, stages, default_limits(2),
+                           [&](size_t stage, size_t layer, const SessionKvSource& src) {
+                               check(layer == 0, "one K/V layer per source stage");
+                               ConversationKv kv;
+                               if (!read_source(src, kv)) return false;
+                               streamed.push_back(std::move(kv));
+                               return true;
+                           },
+                           [&](size_t, ConversationSpillStage&) { ++done_count; return true; }, error),
+          "load a streamed source spill");
+    check(streamed.size() == 2 && done_count == 2, "streamed load completes both stages");
+    check(same_kv(streamed[0], want0) && same_kv(streamed[1], want1), "streamed K/V equals both sources");
+
+    auto bad_sizes = stages;
+    ++bad_sizes[0].headers[0].sizes[0];
+    auto bad_limits = default_limits(2);
+    bad_limits[0].max_kv_bytes.resize(1);
+    bad_limits[0].max_kv_bytes[0] = stages[0].headers[0].sizes;
+    size_t bad_calls = 0;
+    check(!tier.load_stream(match.path, bad_sizes, bad_limits,
+                            [&](size_t, size_t, const SessionKvSource&) { ++bad_calls; return true; },
+                            [&](size_t, ConversationSpillStage&) { return true; }, error),
+          "streamed load rejects a changed size before the callback");
+    check(bad_calls == 0, "changed size fails before any layer callback");
+
+    const fs::path stage1_path = fs::path(match.path).replace_extension(".s1.sess");
+    std::vector<char> corrupt;
+    {
+        std::ifstream in(stage1_path, std::ios::binary);
+        corrupt.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    corrupt[corrupt.size() - 17] ^= 1;
+    {
+        std::ofstream out(stage1_path, std::ios::binary | std::ios::trunc);
+        out.write(corrupt.data(), (std::streamsize) corrupt.size());
+    }
+    std::vector<ConversationSpillStage> failed_stages;
+    check(!tier.prepare_stream(match.path, default_limits(2), failed_stages, error),
+          "prepare rejects a corrupted later stage");
+    check(failed_stages.empty(), "failed prepare leaves its stages empty");
 }
 
 void test_lru_eviction(const fs::path& dir, const SessionFileIdentity& id) {
@@ -351,6 +431,32 @@ void test_lru_eviction(const fs::path& dir, const SessionFileIdentity& id) {
           tier.best(std::vector<int32_t>{51, 52, 53, 54, 55}, {}, true) &&
           tier.best(std::vector<int32_t>{61, 62, 63, 64, 65}, {}, true),
           "the loaded and newer conversations stay");
+
+    // load_stream promotes the entry it restores: the next spill evicts the older, not it
+    ConversationSpillCache streamed;
+    check(streamed.open(dir / "stream-lru", id, unit * 2, error), "open for two streamed spills");
+    SavedConversation sa = part({81, 82, 83, 84}, 0, 2, 91);
+    SavedConversation sb = part({85, 86, 87, 88}, 0, 2, 92);
+    SavedConversation sc = part({89, 90, 91, 92}, 0, 2, 93);
+    check(streamed.spill(sa, error) && streamed.spill(sb, error), "spill two before a streamed load");
+    const auto match_a = streamed.best(std::vector<int32_t>{81, 82, 83, 84, 85}, {}, true);
+    std::vector<ConversationSpillStage> stages;
+    check(match_a && streamed.prepare_stream(match_a.path, default_limits(1), stages, error),
+          "prepare one streamed entry");
+    size_t done = 0;
+    check(streamed.load_stream(match_a.path, stages, default_limits(1),
+                               [](size_t, size_t, const SessionKvSource& src) {
+                                   ConversationKv kv;
+                                   return read_source(src, kv);
+                               },
+                               [&](size_t, ConversationSpillStage&) { ++done; return true; }, error),
+          "streamed load promotes its entry");
+    check(done == 1 && streamed.spill(sc, error), "spill a third after the streamed load");
+    check(streamed.size() == 2 &&
+          streamed.best(std::vector<int32_t>{81, 82, 83, 84, 85}, {}, true) &&
+          streamed.best(std::vector<int32_t>{89, 90, 91, 92, 93}, {}, true) &&
+          !streamed.best(std::vector<int32_t>{85, 86, 87, 88, 89}, {}, true),
+          "the streamed entry stays and the older one is evicted");
 }
 
 void test_duplicate_spill(const fs::path& dir, const SessionFileIdentity& id) {

@@ -34,6 +34,12 @@ struct ConversationSpillMatch {
 // same positions are removed from every stage image, because the stages were split from one chain.
 void conversation_spill_trim_checkpoints(SavedConversation& image);
 
+// One stage of a streamed spill read: metadata without K/V, and one header per K/V layer in file order.
+struct ConversationSpillStage {
+    SavedConversation meta;
+    std::vector<SessionKvSource> headers;
+};
+
 class ConversationSpillCache {
 public:
     bool open(const std::filesystem::path& directory, SessionFileIdentity identity, uint64_t budget_bytes,
@@ -80,11 +86,24 @@ public:
     // Reads stage 0 and every later stage, each with its own geometry/layer range and draft K/V limits.
     bool load(const std::string& path, SavedConversation& image,
               const std::vector<SessionReadLimits>& limits, std::string& error);
+    // Pass 1 for a streamed restore: validate every stage and return its metadata and K/V headers without K/V.
+    bool prepare_stream(const std::string& path, const std::vector<SessionReadLimits>& limits,
+                        std::vector<ConversationSpillStage>& stages, std::string& error);
+    // Pass 2: stream each stage's K/V through `kv` and its metadata through `done`.  A successful load promotes the
+    // entry's last_used; a failed one leaves it unchanged.
+    bool load_stream(const std::string& path, std::vector<ConversationSpillStage>& stages,
+                     const std::vector<SessionReadLimits>& limits,
+                     const std::function<bool(size_t stage, size_t layer, const SessionKvSource&)>& kv,
+                     const std::function<bool(size_t stage, ConversationSpillStage&)>& done,
+                     std::string& error);
     bool spill(const SavedConversation& image, std::string& error);
     // Writes one session file per stage straight from the sources; no host image is captured.
     bool spill_sources(std::vector<SavedConversation> metas,
                        std::vector<std::vector<SessionKvSource>> sources, std::string& error);
     bool erase(const std::string& path, std::string& error);
+    // Protect one entry from drop_superseded and budget eviction while its streamed restore is prepared/run.
+    void guard(const std::string& path) { guard_path_ = path; }
+    void unguard() { guard_path_.clear(); }
     size_t drop_superseded(const std::vector<int32_t>& ids,
                            const std::vector<ConversationImageKey>& images,
                            const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
@@ -130,6 +149,7 @@ private:
     uint64_t budget_ = 0, bytes_ = 0, serial_ = 0, clock_ = 0;
     size_t stale_files_wiped_ = 0, disk_evictions_ = 0;
     std::filesystem::path directory_;
+    std::string guard_path_;      // entry protected from drop_superseded and budget eviction
     std::vector<Entry> entries_;   // oldest spill first
 };
 
