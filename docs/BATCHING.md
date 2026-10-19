@@ -123,6 +123,8 @@ how the work is scheduled or copied, not what is computed; the identity gates an
 | `STRATA_QSA_SLOTS=1` | a window's QSA block scores, top-k and attention run as one launch over its rows |
 | `STRATA_HANDOFF_PIPE=P` | a layer split hands a prompt chunk to the next card in P pieces (2..16), gated by events, on a persistent thread |
 | `STRATA_ADMIT_SHORT_FIRST=N` (server) | a new prompt of at most N tokens takes the control lines before longer ones (a longer one that waited `STRATA_ADMIT_MAX_WAIT_S`, default 30, counts as short) |
+| `STRATA_PRIORITY_AGING_S=S` (server) | with `--priority-admit`: a waiting request reaches class 1 after S seconds and class 2 after 2S (default 30; 0 = off) |
+| `STRATA_PRIORITY_QUERY_S=S` (server) | with `--priority-admit`: how long a request waits for its `TIER` answer before going on as class 0 (default 0.10) |
 | `STRATA_TRACE=1` | one line per admission with its phases (drain, prompt, first window, slot copy, checkpoint copy) |
 | `STRATA_MMQ_DIRECT=1`, `STRATA_MMQ_GROUP_SORT=1` | CUDA, needs the build option `-DSTRATA_MMQ_TAB=ON`: the prompt MMQ reads resident experts in their cache slots; full MMQ groups sorted by row count (docs/DETAILS.md) |
 
@@ -180,6 +182,16 @@ about 10-25% speed per request on this card". `--parallel N` is honoured as aske
   half as long is waiting, the server sends `BYIELD`; at its next chunk boundary the long read stops, the part read
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
   same chunks (at most twice per request).
+- **Live and hot conversations first** (`--priority-admit`, or `"priority_admit": true`; opt-in, needs `--batch`):
+  before a request queues, the server asks the engine which class its prompt falls in (`TIER`, below): 2 = the live
+  session, 1 = a hot conversation (a batch slot's held ids or checkpoints, or a parked one in RAM), 0 = cold or a
+  miss. Admissions go by class first, then `STRATA_ADMIT_SHORT_FIRST`/arrival inside a class; a prompt read gives way
+  at its next chunk boundary to a waiting request of a higher class, not only to a much shorter one. A waiter ages
+  into class 1 after `STRATA_PRIORITY_AGING_S` (default 30 s) and class 2 after twice that, so live turns cannot
+  starve a cold read. The query hashes the prompt's first 8,192 tokens, times out to class 0 after
+  `STRATA_PRIORITY_QUERY_S` (default 0.1 s), changes no cache state (no restore, park, eviction or LRU stamp), and a
+  prompt under 512 tokens asks nothing. Decoding is never interrupted. Off (the default), admission order and the
+  `BYIELD` rule are byte-for-byte what they were.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for
@@ -212,8 +224,9 @@ so the slots never wait for the read and the read is one run with no drain insid
   for the next launch, which wakes it (a timed sleep is a whole timer tick on Windows, up to 15.6 ms). A window that
   will not finish is still found (its graph ended with a layer still to ring, or no layer rang for 20 s), and the stall
   watchdog stays on for the whole read.
-- A waiting shorter request takes over at the read's next chunk (`BYIELD`), also when no slot decodes: the run ends
-  there, the pipeline is drained and the part read waits in a slot, as off the pipeline. A read nobody waits for is not cut.
+- A waiting shorter request - or, with `--priority-admit`, one of a higher class - takes over at the read's next
+  chunk (`BYIELD`), also when no slot decodes: the run ends there, the pipeline is drained and the part read waits
+  in a slot, as off the pipeline. A read nobody waits for is not cut.
 - Off, said once, where the read's thread would allocate or free (`STRATA_PREFILL_HELP=1`, `STRATA_SPLIT_MTP_BATCH=1`),
   where serving a doorbell makes a CUDA call (`--pcie-mode dma`, `STRATA_FS_SLOTS`, the helper caches
   `--expert-cache-device1..3`), and with an expert source that hands out buffers it recycles (the GGUF in place, an
@@ -249,7 +262,8 @@ instead of 85-92.
 The same randomised load (`soak`: three streams, cold joins of 4-64K, short questions, follow-ups of earlier joins,
 clients leaving mid-read and mid-answer; 5 minutes, the same seed) on main and in this mode: 167 and 180 requests
 answered; the longest gap inside a stream 9.8 and 1.0 s (90th percentile 8.5 and 0.7 s); the joins' TTFT median 3.8
-and 4.6 s. A request that comes during a read still waits for it, unless its prompt is under half as long (`BYIELD`).
+and 4.6 s. A request that comes during a read still waits for it, unless its prompt is under half as long (`BYIELD`),
+or it belongs to a higher class with `--priority-admit`.
 
 A 16 GB card on each side (`--vram-reserve-mib 16600 --kv-resident 16384`, the same flags otherwise):
 
@@ -558,6 +572,8 @@ On top of `GEN` / `GENI`:
 | `BSTOP <slot>` | in | end that slot at its next window |
 | `BYIELD <slot>` | in | the prompt being read gives way at its next chunk boundary; its part read waits in `<slot>` (the admission's own, or a free slot for a solo request) |
 | `YIELDED <slot> <tokens>` | out | before the `DONE cancel` of a read that gave way: the request is sent again later and goes on from there |
+| `TIER <seq> <n> <len>:<hash> ...` | in | --priority-admit: which class the prompt with these 512-token prefix hashes belongs to (read-only) |
+| `TIER <seq> <class>` | out | 2 = the live session, 1 = hot (a slot's held ids/checkpoints, a parked conversation), 0 = neither |
 | `INFO ... batch_slots=N` | out | the slots the engine runs (only with `--batch`) |
 
 `tools/batch_test.py` drives the engine directly: the same prompts alone, then together, compared token by token,

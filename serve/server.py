@@ -264,6 +264,9 @@ try:
 except ValueError:
     ADMIT_SHORT_FIRST = 0
 ADMIT_MAX_WAIT_S = _timeout_env("STRATA_ADMIT_MAX_WAIT_S", 30.0) or 0.0
+# A waiting request without a class reaches class 1 after this long and class 2 after twice it: live arrivals cannot
+# starve a cold read.  STRATA_PRIORITY_AGING_S=0 turns aging off (unset: 30 s).
+PRIORITY_AGING_S = _timeout_env("STRATA_PRIORITY_AGING_S", 30.0) or 0.0
 # Request priority (--priority-admit): a prompt's first tokens identify its conversation.  The engine answers a `TIER`
 # query with the class it knows that prompt by (live / hot / cold), and admissions and prompt-read yields follow it.
 # The key is the same on both sides (strata/core/priority.hpp): FNV-1a 64 of the first PRIORITY_KEY_TOKENS ids, probed
@@ -1518,11 +1521,13 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, priority: int = 0):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
-        `new`: the request's first admission (STRATA_ADMIT_SHORT_FIRST orders only these)."""
-        entry = [plen, time.monotonic(), new]           # (length, arrival, ordered: STRATA_ADMIT_SHORT_FIRST)
+        `new`: the request's first admission (the admission order applies to these only).
+        `priority`: its engine class (--priority-admit: 2 live, 1 hot, 0 none)."""
+        # (length, arrival, ordered: an admission, priority class)
+        entry = [plen, time.monotonic(), new, priority]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
@@ -1536,12 +1541,12 @@ class StrataEngine:
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
-                    if turn and new and ADMIT_SHORT_FIRST > 0:
+                    if turn and new and self._admission_ordered_locked():
                         turn = self._admit_next() is entry
                 if turn and self.ctl.acquire(timeout=0.5):
-                    if new and ADMIT_SHORT_FIRST > 0:
-                        with self.slot_cv:              # a shorter one came while this one waited in acquire()
-                            first = self._admit_next() is entry
+                    if new:
+                        with self.slot_cv:              # a higher class or a shorter one came while this one waited in acquire()
+                            first = not self._admission_ordered_locked() or self._admit_next() is entry
                         if not first:
                             self.ctl.release()
                             with self.slot_cv:
@@ -1569,17 +1574,40 @@ class StrataEngine:
             self.slot_cv.notify_all()
         return True
 
+    def _admission_ordered_locked(self):
+        """(the caller holds slot_cv) whether a new admission may have to wait for another: the short-first order is
+        on, or a waiting admission carries a priority class.  Both off: everyone goes on the lock's arrival, as
+        before --priority-admit."""
+        return ADMIT_SHORT_FIRST > 0 or any(
+            len(e) > 3 and e[3] > 0 for e in self.wait_lens if len(e) > 2 and e[2])
+
     def _admit_next(self):
-        """STRATA_ADMIT_SHORT_FIRST=<tokens> (the caller holds slot_cv): the new request that takes the control lines
-        next - one whose prompt is at most that long (it reads little) before a longer one, in arrival order within
-        each; a longer one that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).
-        Off (unset or 0): whoever gets the lock first, as before.  Only the order changes, never what is read."""
+        """(the caller holds slot_cv) the new request that takes the control lines next.
+
+        With a priority class (--priority-admit), the higher class first - live, hot, cold - and inside a class
+        STRATA_ADMIT_SHORT_FIRST as before; a request ages into class 1 after PRIORITY_AGING_S and class 2 after
+        twice it, so a live arrival cannot starve it.  Without any class: STRATA_ADMIT_SHORT_FIRST=<tokens> - a
+        prompt of at most that long (it reads little) before a longer one, in arrival order within each; a longer one
+        that has waited STRATA_ADMIT_MAX_WAIT_S counts as short (it is never held back for good).  With neither:
+        whoever gets the lock first, as before.  Only the order changes, never what is read."""
         now = time.monotonic()
         ordered = [e for e in self.wait_lens if len(e) > 2 and e[2]]
         if not ordered:
             return None
-        return min(ordered, key=lambda e: (0 if e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S else 1,
-                                           e[1]))
+        has_priority = any((e[3] if len(e) > 3 else 0) > 0 for e in ordered)
+        if not has_priority and ADMIT_SHORT_FIRST <= 0:
+            return None
+
+        def rank(e):
+            cls = e[3] if len(e) > 3 else 0
+            if PRIORITY_AGING_S > 0:
+                age = now - e[1]
+                cls = min(2, cls + int(age >= PRIORITY_AGING_S) + int(age >= 2 * PRIORITY_AGING_S))
+            short = 0 if ADMIT_SHORT_FIRST > 0 and (
+                e[0] <= ADMIT_SHORT_FIRST or now - e[1] >= ADMIT_MAX_WAIT_S) else 1
+            return (-cls, short, e[1]) if has_priority else (short, e[1])
+
+        return min(ordered, key=rank)
 
     SOLO_AGAIN_MAX = 2      # how often a request left alone in a slot goes back to the solo path
     SOLO_AGAIN_MIN_LEFT = 32  # ... only with at least this many tokens still allowed (max_tokens)
@@ -1594,10 +1622,19 @@ class StrataEngine:
         with self.slot_cv:
             return sum(1 for b in self.slot_busy if b) == 1 and self.waiting == 0
 
-    def _shorter_waiting(self, plen: int) -> bool:
-        """#656: someone waits for the control lines with a prompt under half this one's: worth giving way to."""
+    def _preemption_waiting(self, plen: int, priority: int) -> bool:
+        """(the caller holds no lock) whether this prompt read - of class `priority` - should give way at its next
+        chunk boundary: a waiting request of a HIGHER class always, one of the same class when its prompt is under
+        half this one's (#656: a chat question behind a long read).  A live request's read never gives way to a
+        cold one.  Only the read gives way; decoding is never interrupted."""
         with self.slot_cv:
-            return any(e[0] * 2 <= plen for e in self.wait_lens)
+            for e in self.wait_lens:
+                cls = e[3] if len(e) > 3 else 0
+                if cls > priority:
+                    return True
+                if cls == priority and e[0] * 2 <= plen:
+                    return True
+            return False
 
     def generate_batched(self, ids, max_new, sampling, cancel, embeddings=None):
         """--batch.  Alone (no slot busy, nobody waiting): the solo path (GEN, with drafts: the fastest stream)
@@ -1613,12 +1650,15 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
+        # --priority-admit: this request's class (Service.run put the engine's answer there; 0 = none).  It orders
+        # its admission and decides what its own prompt read gives way to - never what is read or decoded.
+        priority = max(0, min(2, int((sampling or {}).get("strata_priority") or 0)))
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt), new=True)
+        ok = yield from self._take_control(cancel, len(prompt), new=True, priority=priority)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1651,7 +1691,7 @@ class StrataEngine:
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._preemption_waiting(len(prompt), priority)):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -1744,7 +1784,7 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, priority=priority)
                         if not ok:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1765,7 +1805,7 @@ class StrataEngine:
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._shorter_waiting(len(prompt))):
+                                self._preemption_waiting(len(prompt), priority)):
                             self._send(f"BYIELD {slot}")
                             asked = True
                     try:

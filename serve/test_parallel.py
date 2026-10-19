@@ -83,6 +83,16 @@ READF = "--readfield" in args   # DONE's 15th field: the prompt tokens the engin
 REUSE = "--reuse" in args     # DONE's reused field as the engine gives it: a continued prompt is all held but its last
 def reused(ids):              # token (the request's own output included), a fresh one the first 3 tokens
     return 0 if not REUSE else len(ids) - 1 if continued(ids)[1] else 3
+# --tier-live-after N (--priority-admit): answer the first N TIER queries with class 0, then 2 - a scripted live turn
+tier_live = int(args[args.index("--tier-live-after") + 1]) if "--tier-live-after" in args else None
+tier_asked = [0]
+def tier_answer(l):
+    n = tier_asked[0]
+    tier_asked[0] += 1
+    cls = 2 if tier_live is not None and n >= tier_live else 0
+    if log:
+        log.write(f"TIER {l.split()[1]} {cls}\n"); log.flush()
+    print(f"TIER {l.split()[1]} {cls}", flush=True)
 while True:
     try:
         line = lines.get(timeout=STEP if active else None)
@@ -90,6 +100,9 @@ while True:
         line = ""
     if line is None or line == "QUIT":
         break
+    if line.startswith("TIER "):
+        tier_answer(line)
+        continue
     if line.startswith("BYIELD "):
         continue                              # too late: the read it was for has ended
     if line.startswith("BSTOP "):
@@ -145,6 +158,8 @@ while True:
                     ys = int(l2.split()[1])
                     if len(ids) - 1 - q > CH and (slot is None or ys == slot) and given is None:
                         given = (ys, q)
+                elif l2 and l2.startswith("TIER "):
+                    tier_answer(l2)           # answered between chunks; not queued again (the read still holds the loop)
                 else:
                     held.append(l2)
             for l2 in held:
@@ -526,6 +541,39 @@ class ParallelService(unittest.TestCase):
         self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
         with self.svc.status_lock:
             self.assertEqual(len(self.svc.history), 2)
+        self.assertFalse(any(self.engine.slot_busy))
+
+    def test_a_hot_follow_up_preempts_a_long_cold_read(self):
+        """--priority-admit: the engine classes the live conversation's next turn 2 and the long cold read 0, so the
+        long read gives way at a chunk boundary and the live turn is answered first.  Its TIER query is sent while
+        the long request is reading, so the element that answers it there (the prompt-read scan, not the command
+        loop) is what the test exercises."""
+        self.start(2, more=["--tier-live-after", "2"])
+        self.svc.priority_admit = True
+        # every prompt is over one 512-token probe (or no query is sent), and the follow-up is over half the long
+        # prompt (or #656's length rule alone would make the long read give way: the class has to decide)
+        self.assertEqual(self.chat("warm " * 600)["choices"][0]["message"]["content"],
+                         "ok, done.")                                            # query 1: class 0
+        long_q, live_q = "long " * 600, "follow up " * 200
+        done, res = [], {}
+
+        def go(text):
+            r = self.chat(text, max_tokens=64)
+            res[text] = r["choices"][0]["message"]["content"]
+            done.append(text)
+
+        a = threading.Thread(target=go, args=(long_q,))
+        a.start()
+        time.sleep(0.15)                 # the long read is under way (its query, #2, answered: class 0)
+        go(live_q)                       # query #3 arrives during that read: class 2
+        a.join(30)
+        self.assertFalse(a.is_alive(), "the long request never finished")
+        self.assertEqual(res, {long_q: "ok, done.", live_q: "ok, done."})
+        self.assertEqual(done, [live_q, long_q], "the live follow-up is answered before the long cold read")
+        log = self.log.read_text().splitlines()
+        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
+        self.assertEqual([x.split()[2] for x in log if x.startswith("TIER ")], ["0", "0", "2"],
+                         "each query answered once, the live one between the long read's chunks")
         self.assertFalse(any(self.engine.slot_busy))
 
     def test_the_way_is_asked_between_far_apart_progress_lines(self):

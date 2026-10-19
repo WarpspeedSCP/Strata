@@ -67,10 +67,12 @@ class AdmitOrderTest(unittest.TestCase):
         self.assertTrue(cond())
 
     def queue(self, *reqs):
-        """While a long read holds the control lines, the requests arrive in this order; then the read ends."""
+        """While a long read holds the control lines, the requests arrive in this order (name, tokens[, class]);
+        then the read ends."""
         self.assertTrue(self.e.ctl.acquire(timeout=1))
-        for name, plen in reqs:
-            self.take(name, plen, new=True)
+        for req in reqs:
+            name, plen = req[0], req[1]
+            self.take(name, plen, new=True, **({"priority": req[2]} if len(req) > 2 else {}))
             self.until(lambda n=len(self.order) + sum(1 for _ in self.e.wait_lens): self.e.waiting >= 1)
             time.sleep(0.02)                        # (distinct arrival times)
         self.until(lambda: self.e.waiting == len(reqs))
@@ -102,6 +104,40 @@ class AdmitOrderTest(unittest.TestCase):
         with mock.patch.object(server, "ADMIT_SHORT_FIRST", 0):
             order = self.queue(("agent1", 120000), ("chat", 500))
         self.assertEqual(sorted(order), ["agent1", "chat"])            # both get their turn, in any order
+
+    def test_live_goes_before_hot_before_cold(self):
+        """--priority-admit: the engine's classes order first admissions, whatever the prompt lengths."""
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 0), mock.patch.object(server, "PRIORITY_AGING_S", 0.0):
+            order = self.queue(("cold", 120000, 0), ("hot", 150000, 1), ("live", 20000, 2))
+        self.assertEqual(order, ["live", "hot", "cold"])
+
+    def test_a_cold_request_ages_into_the_live_class_and_goes_by_arrival(self):
+        """Aging is evaluated at admission time (nothing is rewritten): after two aging steps a class-0 waiter ties
+        a class-2 arrival and wins by arrival, so live arrivals cannot starve it."""
+        with mock.patch.object(server, "ADMIT_SHORT_FIRST", 0), mock.patch.object(server, "PRIORITY_AGING_S", 0.2):
+            self.assertTrue(self.e.ctl.acquire(timeout=1))
+            self.take("cold", 120000, new=True, priority=0)
+            self.until(lambda: self.e.waiting == 1)
+            time.sleep(0.45)                        # past two aging steps: class 0 -> 2
+            self.take("live", 20000, new=True, priority=2)
+            self.until(lambda: self.e.waiting == 2)
+            self.e.ctl.release()
+            self.until(lambda: len(self.order) == 2, s=15.0)
+        self.assertEqual(self.order, ["cold", "live"])
+
+    def test_a_read_gives_way_by_class_and_length(self):
+        """_preemption_waiting: a higher class always preempts a prompt read; the same class only under half its
+        length (the #656 rule); a lower class never does."""
+        e = self.e
+        e.wait_lens.append([9000, time.monotonic(), True, 1])
+        self.assertFalse(e._preemption_waiting(12000, 1), "a hot waiter at most this long does not preempt a hot read")
+        self.assertTrue(e._preemption_waiting(12000, 0), "a cold read gives way to a waiting hot request")
+        self.assertFalse(e._preemption_waiting(12000, 2), "a live read does not give way to a hot request")
+        e.wait_lens[0][3] = 2
+        e.wait_lens.append([2000, time.monotonic(), True, 2])
+        self.assertTrue(e._preemption_waiting(12000, 2), "same class, under half: as before #656")
+        e.wait_lens[:] = [[2000, time.monotonic(), True, 0]]
+        self.assertFalse(e._preemption_waiting(12000, 1), "a hot read does not give way to a cold request")
 
     def test_a_continuation_is_not_held_back(self):
         """A request already admitted once (new=False: promoted from the solo path) is not part of the order."""

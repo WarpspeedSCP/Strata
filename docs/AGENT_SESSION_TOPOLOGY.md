@@ -1,6 +1,7 @@
 # Agent session topology scheduling
 
-Status: idea, not implemented, shelved. This note records a design for later; it is not a plan.
+Status: idea, not implemented, shelved. This note records a design for later; it is not a plan. The tier query its
+dispatch half needed now exists (`TIER`, `--priority-admit` in docs/BATCHING.md); the tree metadata does not.
 
 ## Why
 
@@ -25,8 +26,11 @@ The spill benchmark measured the write sizes this would avoid: about 4.2 GiB for
 
 `serve/server.py` runs one sequence at a time behind a control-line FIFO. With `--batch` it keeps a waiting list and has:
 
-- `_admit_next()`: short prompts before long ones when `STRATA_ADMIT_SHORT_FIRST` is set.
-- `_shorter_waiting()`: a long prompt read gives way at a chunk boundary to a much shorter waiting prompt (`BYIELD`).
+- `_admit_next()`: with `--priority-admit`, the engine's class first (live, then hot, then cold), and short prompts
+  before long ones when `STRATA_ADMIT_SHORT_FIRST` is set. Aging (`STRATA_PRIORITY_AGING_S`, default 30 s) is
+  evaluated when the order is decided, so a waiter reaches class 1 after that long and class 2 after twice it.
+- `_preemption_waiting()`: a prompt read gives way at a chunk boundary (`BYIELD`) to a waiting request of a higher
+  class, or to one of its own class whose prompt is under half as long.
 - `YIELDS_MAX = 2`: a request's prompt read yields at most twice.
 - `--admit-max-wait`: a long request that waits long enough counts as short.
 
@@ -37,7 +41,14 @@ The engine is the only component that knows the conversation tiers:
 - cold: a disk sidecar matches.
 - miss: no cached prefix.
 
-`ConversationCache::best` and `ConversationSpillCache::best` already compute those matches from in-memory metadata. The server has no query for them.
+`ConversationCache::best` and `ConversationSpillCache::best` already compute those matches from in-memory metadata.
+
+The read-only `TIER` query exposes the first of these (live 2, hot 1, cold/miss 0): the server sends the hashes of the
+prompt's first 8,192 tokens at 512-token boundaries (the key in `include/strata/core/priority.hpp`, repeated in
+`serve/server.py`) and the engine compares them with the live session, each batch slot's held ids and checkpoints, and
+the parked conversations. It changes no state, and the prompt-read loop answers it between chunks, so a live request
+can ask while a cold read holds the main loop. Disk sidecars are not walked: a disk-only match stays cold. It says
+nothing about which parked conversation belongs to which session - that is the part this note is about.
 
 ## What the client would need to send
 
@@ -74,6 +85,10 @@ Only runnable turns are eligible. For those:
 
 The server would need a read-only `MATCH` or `TIER` query, or a small cache-status mirror. A `MATCH` query must not restore anything or change LRU state. If the engine is busy reading a long prompt, the answer can wait for a chunk boundary.
 
+`TIER` answers the class only, and `--priority-admit` uses it for rule 1 and for the prompt-read yield. Rules 2-5
+(prefix length, expected time to first token, fair-share across trees, depth-first inside a tree) need the tree
+metadata this note is about.
+
 ### Retention
 
 The cache policy uses the tree:
@@ -105,13 +120,16 @@ Rules:
 
 The required tree metadata is not in the API today. Adding a scheduler that infers parent/child relationships from prompts would be fragile and could make latency worse. The safe prerequisite is a client that identifies sessions and turns.
 
-There is a second prerequisite: the server needs the engine's live/hot/cold classification. That is a small query, but it does not exist yet. Adding tier priority without topology would still churn parents during child runs; adding topology without tier priority would not know which parked copy is useful.
+There was a second prerequisite: the server needs the engine's live/hot/cold classification. That now exists (`TIER`,
+`--priority-admit`), but tier priority without topology still churns parents during child runs: a parent's parked copy
+and a cold agent read can both be hot by prefix, and only the client knows which is a join. Topology without tier
+priority would not know which parked copy is useful.
 
 ## If revisited
 
 1. Add `session_id`, `parent_id`, and `turn_id` to the request API or headers. Keep them optional; requests without them stay on the current FIFO/short-first path.
-2. Add a read-only tier query to the engine, or export enough cache metadata for the server to classify a prompt without blocking generation.
-3. Extend `_admit_next()` with class, aging, and fair-share across trees.
+2. ~~Add a read-only tier query to the engine~~: done (`TIER`, `--priority-admit`); a longer prefix or expected TTFT would still need more metadata.
+3. Extend `_admit_next()` with class and aging under the tree rules: class and aging are done; fair-share across trees is not.
 4. Add retention protection in the conversation cache: ancestors of active sessions, root, pinned prefixes, with a byte cap.
 5. Add a per-request preemption budget and make it observable.
 6. Measure queue wait by class, cold writes per session, evictions, restores, preemptions, and stalls. Compare against the current scheduler on the same prompts.
