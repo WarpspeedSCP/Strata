@@ -132,7 +132,7 @@ def run_arm(name, exe, cfg, args, tok, prompts, max_new, spill_dir):
                         tok.encode(user_turn(q), parse_special=True)
                 print(f"{name} phase {phase} conv {i}: {done['prompt_tokens']} toks, reused {done['reused']}, "
                       f"prompt {done['prompt_ms']/1000:.2f}s, wall {rows[-1]['wall_s']:.2f}s", flush=True)
-                if phase == 0 and i == 1 and name in ("old-ram", "old-ram4", "new-ram4", "new-disk", "new-disk6"):
+                if phase == 0 and i == 1 and name in ("old-ram", "old-ram4", "new-ram4", "new-ram6", "new-ram8", "new-disk", "new-disk6", "new-disk8"):
                     log = log_path.read_text(errors="replace") if log_path.exists() else ""
                     if "parked" not in log or "skip parking (snapshot" in log:
                         raise SystemExit(f"{name}: parking gate failed; tail:\n" + "\n".join(log.splitlines()[-20:]))
@@ -159,29 +159,40 @@ def main():
     ap.add_argument("--old", required=True, help="origin/main engine")
     ap.add_argument("--new", required=True, help="branch engine")
     ap.add_argument("--targets", default="105000,110000,115000")
+    ap.add_argument("--prompts-json", default="", help="labels + ready token-id prompts from omp_history_prompts.py")
     ap.add_argument("--max-new", type=int, default=8)
     ap.add_argument("--arms", default="old-default,old-ram,new-disk")
     ap.add_argument("--out", default="/tmp/strata_switch_bench.json")
     ap.add_argument("--exact", action="store_true", help="add --pcie-frac 0 for token-identical runs")
+    ap.add_argument("--extra", default="", help="extra engine arguments for every arm")
     a = ap.parse_args()
 
     cfg = json.loads(Path(a.config).read_text())
     tok = tokenizer(cfg["tokenizer"])
     base = without_cache_flags(list(cfg["args"]))
-    targets = [int(x) for x in a.targets.split(",")]
-    tags = ["Benchmark conversation Alpha, topic distributed systems",
-            "Benchmark conversation Beta, topic compiler internals",
-            "Benchmark conversation Gamma, topic datastore repair"]
-    prompts = [build_prompt(tok, t, tag) for t, tag in zip(targets, tags)]
-    print("target/actual tokens:", [(t, len(p)) for t, p in zip(targets, prompts)], flush=True)
+    if a.prompts_json:
+        source = json.loads(Path(a.prompts_json).read_text())
+        prompts = source["prompts"]
+        targets = [len(p) for p in prompts]
+        print("real prompts:", list(zip(source.get("labels", []), targets)), flush=True)
+    else:
+        targets = [int(x) for x in a.targets.split(",")]
+        tags = ["Benchmark conversation Alpha, topic distributed systems",
+                "Benchmark conversation Beta, topic compiler internals",
+                "Benchmark conversation Gamma, topic datastore repair"]
+        prompts = [build_prompt(tok, t, tag) for t, tag in zip(targets, tags)]
+        print("target/actual tokens:", [(t, len(p)) for t, p in zip(targets, prompts)], flush=True)
 
     common = ["--prompt-cache", "6", "--conversation-cache-min-tokens", "2048",
               "--conversation-cache-min-free-mib", "1024", "--adapt-every", "1000000"]
     if a.exact:
         common += ["--pcie-frac", "0"]
+    if a.extra:
+        common += a.extra.split()
     ram = ["--conversation-cache-mib", "15360", "--conversation-cache-slots", "1"]
     ram4 = ["--conversation-cache-mib", "15360", "--conversation-cache-slots", "4"]
     ram6 = ["--conversation-cache-mib", "6144", "--conversation-cache-slots", "1"]
+    ram8 = ["--conversation-cache-mib", "8192", "--conversation-cache-slots", "1"]
     spill_root = Path(tempfile.mkdtemp(prefix="strata-switch-bench-"))
     results = []
     try:
@@ -196,6 +207,16 @@ def main():
                 results.append(run_arm(name, a.old, cfg, base + common + ram4, tok, list(prompts), a.max_new, None))
             elif name == "new-ram4":
                 results.append(run_arm(name, a.new, cfg, base + common + ram4, tok, list(prompts), a.max_new, None))
+            elif name == "new-ram6":
+                results.append(run_arm(name, a.new, cfg, base + common + ram6, tok, list(prompts), a.max_new, None))
+            elif name == "new-ram8":
+                results.append(run_arm(name, a.new, cfg, base + common + ram8, tok, list(prompts), a.max_new, None))
+            elif name == "new-disk8":
+                spill = spill_root / name
+                results.append(run_arm(name, a.new, cfg, base + common + ram8 +
+                                       ["--conversation-cache-spill-dir", str(spill),
+                                        "--conversation-cache-disk-mib", "98304"],
+                                       tok, list(prompts), a.max_new, spill))
             elif name == "new-disk6":
                 spill = spill_root / name
                 results.append(run_arm(name, a.new, cfg, base + common + ram6 +
