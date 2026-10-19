@@ -383,3 +383,52 @@ The exact-prefix sidecar, file identity checks, staged files, O_DIRECT writes, c
 - Deduplicate spills by prefix, including the shutdown `spill_all` path.
 - Measure `--no-prefill-borrow` and a smaller `--prefill` chunk separately. Both reduce host RAM; the first 28 GiB attempt did not produce data.
 - Keep 15,360 MiB with 4 slots for three 100K conversations. For near-full 240K, one image is 7.6 to 8.1 GB, so a multi-slot RAM cache cannot hold several. The disk tier matters there, but it needs the capture-to-disk and streamed-restore changes above.
+
+## Status after the memory fixes
+
+The branch now has the following changes. They are measured on the same two builds and the same model/config, with the spill directory on the NVMe (`TMPDIR=/home/wscp/Strata-data/tmp`), not on the 31 GiB `/tmp` tmpfs.
+
+- A disk restore checks the sum of the stage read peaks, not one stage at a time.
+- Before a disk read it drops retained K/V and evicts unpinned parked conversations until the total plus floor fits.
+- A disk restore does not retain a second host K/V copy.
+- Parking refusal now writes the conversation from device K/V to disk with `conversation_snapshot_sources`; no host image is captured.
+- Disk eviction uses `last_used`, and a successful load promotes the entry. Ties keep the older index.
+- Both spill paths call `drop_superseded` before writing.
+
+### Final measurements
+
+| Case | Result |
+|---|---|
+| 131K synthetic, two conversations, 15,360 MiB / 1 slot | Cold 92.6 s and 93.2 s. The first 131K conversation restored 130,995 tokens in 2.76 s (0.34 s restore, the rest the 38-token tail); the second was refused at `4348 MiB plus the floor`. |
+| 105K/110K/115K synthetic, 15,360 MiB / 1 slot | Cold reads completed. The 105K image parked at 3.53 GiB; later images direct-spilled. No full restore; every revisit reused only the 3,106-token shared root. |
+| 182K/172K/139K real OMP histories, three conversations | Eight direct spills, 42,473 MiB on disk, no disk restores. Restore refused at 4,573–5,735 MiB plus floor. |
+| 240K synthetic, two conversations | Direct spill 7,247 MiB in 3–12 s. Restore refused at 7,282 MiB plus floor. |
+| 3K control | `old-default` and `new-default` outputs identical; no disk-tier line in `new-default`. |
+| Unit tests | `conversation_spill_test` 85 checks; `conversation_file_test`, `conversation_cache_test`, `conversation_snapshot_test` pass. |
+
+The 131K result is the scaled-back acceptance point. One 131K conversation is hot in RAM and restores without a full host image; the second one direct-spills and its full-image restore does not fit. Larger contexts serve cold and direct-spill, but their restores are refused at the current resident set.
+
+Two operational notes from these runs:
+
+- Without `--vram-reserve-later-mib 988`, the 15 GiB arm stalled at layer 3 with 502–604 MiB of VRAM free. The reserve is part of the benchmark configuration, not the spill code.
+- The spill directory must be on a real disk. The benchmark harness previously used `/tmp`, which is tmpfs on this machine; a 7.2 GB direct spill there under 280 MiB available RAM stalled the engine. The same run completed when `TMPDIR` pointed at the NVMe.
+
+### Revised target
+
+Use `--max-context 131072` for the initial high-context configuration. At the measured resident set, one 131K image is about 4.2 GiB and fits beside the 1 GiB floor. A 15 GiB cache budget does not change that; the physical resident set does.
+
+Accept:
+
+- 131K cold reads, parking, and one hot-conversation restore.
+- Direct spill for any context, including 182K and 240K.
+- Cold fallback when a restore's read peak plus floor does not fit.
+
+Do not promise:
+
+- 182K or 240K full restores at 36 GiB resident without streamed restore.
+- Multiple hot 131K conversations at the current resident set.
+- 6 GiB or 8 GiB high-context restores.
+
+### Next
+
+The remaining restore ceiling is the full `SavedConversation` K/V allocation in `session_file_read`. The next design is a streamed reader plus a write-back hot/cold cache: RAM holds hot conversations, disk is written on eviction and clean shutdown, and a disk restore streams directly to the GPUs. That removes the 4.2–7.3 GB restore allocation. It is tracked separately from this change.
