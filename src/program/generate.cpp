@@ -12132,37 +12132,68 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching spilled "
                                  "conversation (%s); keeping it\n", why.c_str());
                 } else {
-                    strata::core::SavedConversation image;
-                    std::string load_error;
-                    const auto t0 = Clock::now();
-                    if (!conversation_spill.load(spilled.path, image, limits, load_error)) {
+                    const uint64_t total_peak = spilled.read_peak ? spilled.read_peak
+                                                                  : strata::core::session_read_peak_bytes(
+                                                                        spilled.file_bytes);
+                    const uint64_t floor = (uint64_t) o.conversation_cache_min_free_mib << 20;
+                    auto admit_total = [&](std::string& why) {
+                        const auto mem = strata::core::sample_host_memory();
+                        const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available)
+                                                                  : std::nullopt;
+                        if (strata::core::conversation_memory_admit(avail, total_peak, floor)) return true;
+                        why = "not enough RAM to read a spilled conversation (" +
+                              std::to_string(total_peak >> 20) + " MiB plus the floor needed)";
+                        return false;
+                    };
+                    if (!admit_total(why)) {
+                        auto released = conversations.take_reuse();   // drop the retained K/V before the read
+                        (void) released;
+                        size_t evicted = 0;
+                        while (!admit_total(why) && evicted < conversations.slots() && conversations.evict_oldest())
+                            ++evicted;
+                        if (evicted)
+                            std::fprintf(stderr, "strata serve: conversation cache: evicted %zu parked conversation%s "
+                                         "to admit a disk restore (%llu MiB plus %lld MiB floor)\n", evicted,
+                                         evicted == 1 ? "" : "s", (unsigned long long) (total_peak >> 20),
+                                         (long long) o.conversation_cache_min_free_mib);
+                    }
+                    if (!admit_total(why)) {
                         std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching spilled "
-                                     "conversation (%s); keeping it\n", load_error.c_str());
+                                     "conversation (%s); keeping it\n", why.c_str());
                     } else {
-                        auto confirmed = [&](const strata::core::SavedConversation& loaded, int64_t want) {
-                            if ((int64_t) loaded.live.ids.size() == want)
-                                return strata::core::conversation_prefix_at(loaded.live, ids, req_imgs,
-                                                                            (size_t) want) == want;
-                            for (const auto& c : loaded.checkpoints)
-                                if ((int64_t) c.ids.size() == want)
-                                    return strata::core::conversation_prefix_at(c, ids, req_imgs,
-                                                                                (size_t) want) == want;
-                            return false;
-                        };
-                        if (!confirmed(image, spilled.tokens)) {
-                            std::string erase_error;
-                            conversation_spill.erase(spilled.path, erase_error);
-                            std::fprintf(stderr, "strata serve: conversation cache disk: discarding a spilled "
-                                         "conversation whose sidecar and file disagree%s\n",
-                                         erase_error.empty() ? "" : (" (" + erase_error + ")").c_str());
+                        for (auto& l : limits) l.admit = {};   // the total check above covers the whole read
+                        strata::core::SavedConversation image;
+                        std::string load_error;
+                        const auto t0 = Clock::now();
+                        if (!conversation_spill.load(spilled.path, image, limits, load_error)) {
+                            std::fprintf(stderr, "strata serve: conversation cache disk: cannot read the matching "
+                                         "spilled conversation (%s); keeping it\n", load_error.c_str());
                         } else {
-                            incoming.emplace(std::move(image));
-                            incoming_from_disk = true;
-                            incoming_tokens = spilled.tokens;
-                            incoming_live = spilled.live;
-                            spill_take = spilled.live || spilled.pinned || spilled.tokens >= spilled.deepest;
-                            disk_chosen = true;
-                            disk_t0 = t0;
+                            auto confirmed = [&](const strata::core::SavedConversation& loaded, int64_t want) {
+                                if ((int64_t) loaded.live.ids.size() == want)
+                                    return strata::core::conversation_prefix_at(loaded.live, ids, req_imgs,
+                                                                                (size_t) want) == want;
+                                for (const auto& c : loaded.checkpoints)
+                                    if ((int64_t) c.ids.size() == want)
+                                        return strata::core::conversation_prefix_at(c, ids, req_imgs,
+                                                                                    (size_t) want) == want;
+                                return false;
+                            };
+                            if (!confirmed(image, spilled.tokens)) {
+                                std::string erase_error;
+                                conversation_spill.erase(spilled.path, erase_error);
+                                std::fprintf(stderr, "strata serve: conversation cache disk: discarding a spilled "
+                                             "conversation whose sidecar and file disagree%s\n",
+                                             erase_error.empty() ? "" : (" (" + erase_error + ")").c_str());
+                            } else {
+                                incoming.emplace(std::move(image));
+                                incoming_from_disk = true;
+                                incoming_tokens = spilled.tokens;
+                                incoming_live = spilled.live;
+                                spill_take = spilled.live || spilled.pinned || spilled.tokens >= spilled.deepest;
+                                disk_chosen = true;
+                                disk_t0 = t0;
+                            }
                         }
                     }
                 }
