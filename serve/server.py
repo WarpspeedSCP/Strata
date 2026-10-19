@@ -832,6 +832,11 @@ class StrataEngine:
             self.info["version"] = json.loads((Path(exe).parent / "BUILD.json").read_text()).get("version")
         except (OSError, ValueError):
             self.info["version"] = None
+        # --priority-admit: the TIER queries in flight, by the sequence number the engine echoes.  A waiter is
+        # [Event, class]; an answer that arrives after its query timed out finds no entry and is dropped.
+        self.priority_seq = 0
+        self.priority_waiters = {}
+        self.priority_lock = threading.Lock()
         if lazy:
             return
         self.unloaded = False            # `ended` stays True until READY (below): not alive while starting (#344)
@@ -1008,6 +1013,19 @@ class StrataEngine:
                 except OSError:
                     pass
                 break                           # publish EOF, never the trailing DONE
+            if line.startswith("TIER "):        # --priority-admit: an answer, never data for a request
+                f = line.split()
+                # a dead engine's buffered answer must not be read as its successor's (the sequences start again)
+                if self.proc is proc and len(f) >= 3 and f[1].lstrip("-").isdigit():
+                    with self.priority_lock:
+                        waiter = self.priority_waiters.pop(int(f[1]), None)
+                    if waiter is not None:
+                        try:
+                            waiter[1] = int(f[2])
+                        except ValueError:
+                            waiter[1] = 0
+                        waiter[0].set()
+                continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
                     slot_q[int(line.split()[1])].put(line)
@@ -1265,6 +1283,37 @@ class StrataEngine:
                 self.proc.stdin.flush()
         except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+
+    def priority_query(self, ids, timeout=None):
+        """The engine's live/hot/cold class for this prompt, or None after the query timeout.
+
+        One `TIER` line of 512-token probes (the key both sides share: strata/core/priority.hpp), one idle stdin
+        write and one wait on an Event: it never holds the control lock or slot_cv, and the engine answers it
+        between the chunks of a prompt read.  None (or 0) means no class: the request queues as before."""
+        if not self.alive():
+            return None
+        probes = []
+        limit = min(len(ids), PRIORITY_KEY_TOKENS)
+        for n in range(PRIORITY_PROBE_STEP, limit + 1, PRIORITY_PROBE_STEP):
+            probes.append((n, priority_token_hash(ids, n)))
+        if not probes:                                  # shorter than one probe: no conversation to recognise
+            return 0
+        with self.priority_lock:
+            seq = self.priority_seq
+            self.priority_seq += 1
+            waiter = [threading.Event(), None]
+            self.priority_waiters[seq] = waiter
+        try:
+            self._send("TIER %d %d %s" % (seq, len(probes), " ".join("%d:%016x" % p for p in probes)))
+        except EngineDied:
+            with self.priority_lock:
+                self.priority_waiters.pop(seq, None)
+            return None
+        if not waiter[0].wait(PRIORITY_QUERY_S if timeout is None else timeout):
+            with self.priority_lock:
+                self.priority_waiters.pop(seq, None)
+            return None
+        return waiter[1]
 
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
