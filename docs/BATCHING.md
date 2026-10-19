@@ -124,7 +124,7 @@ how the work is scheduled or copied, not what is computed; the identity gates an
 | `STRATA_HANDOFF_PIPE=P` | a layer split hands a prompt chunk to the next card in P pieces (2..16), gated by events, on a persistent thread |
 | `STRATA_ADMIT_SHORT_FIRST=N` (server) | a new prompt of at most N tokens takes the control lines before longer ones (a longer one that waited `STRATA_ADMIT_MAX_WAIT_S`, default 30, counts as short) |
 | `STRATA_PRIORITY_AGING_S=S` (server) | with `--priority-admit`: a waiting request reaches class 1 after S seconds and class 2 after 2S (default 30; 0 = off) |
-| `STRATA_PRIORITY_QUERY_S=S` (server) | with `--priority-admit`: how long a request waits for its `TIER` answer before going on as class 0 (default 0.10) |
+| `STRATA_PRIORITY_QUERY_S=S` (server) | with `--priority-admit`: how long the synchronous `priority_query` helper waits for its `TIER` answer (default 0.10); a request never waits - the answer raises its waiting entry when it comes |
 | `STRATA_TRACE=1` | one line per admission with its phases (drain, prompt, first window, slot copy, checkpoint copy) |
 | `STRATA_MMQ_DIRECT=1`, `STRATA_MMQ_GROUP_SORT=1` | CUDA, needs the build option `-DSTRATA_MMQ_TAB=ON`: the prompt MMQ reads resident experts in their cache slots; full MMQ groups sorted by row count (docs/DETAILS.md) |
 
@@ -183,15 +183,19 @@ about 10-25% speed per request on this card". `--parallel N` is honoured as aske
   so far is copied into a slot, the short request is admitted, and the long one then goes on from its slot with the
   same chunks (at most twice per request).
 - **Live and hot conversations first** (`--priority-admit`, or `"priority_admit": true`; opt-in, needs `--batch`):
-  before a request queues, the server asks the engine which class its prompt falls in (`TIER`, below): 2 = the live
-  session, 1 = a hot conversation (a batch slot's held ids or checkpoints, or a parked one in RAM), 0 = cold or a
-  miss. Admissions go by class first, then `STRATA_ADMIT_SHORT_FIRST`/arrival inside a class; a prompt read gives way
-  at its next chunk boundary to a waiting request of a higher class, not only to a much shorter one. A waiter ages
-  into class 1 after `STRATA_PRIORITY_AGING_S` (default 30 s) and class 2 after twice that, so live turns cannot
-  starve a cold read. The query hashes the prompt's first 8,192 tokens, times out to class 0 after
-  `STRATA_PRIORITY_QUERY_S` (default 0.1 s), changes no cache state (no restore, park, eviction or LRU stamp), and a
-  prompt under 512 tokens asks nothing. Decoding is never interrupted. Off (the default), admission order and the
-  `BYIELD` rule are byte-for-byte what they were.
+  the server sends the engine a `TIER` query for the request's prompt (`TIER`, below) and queues the request at once;
+  the class is 2 = the live session, 1 = a hot conversation (a batch slot's held ids or checkpoints, or a parked one
+  in RAM), 0 = cold or a miss. The answer does not block the request: when it arrives (the engine answers between
+  chunks of a prompt read, which can be seconds), it raises the class of the request's waiting entry, so admissions go
+  by class first, then `STRATA_ADMIT_SHORT_FIRST`/arrival inside a class, and a prompt read gives way at its next
+  boundary to a waiting request of a higher class, not only to a much shorter one. A waiter ages into class 1 after
+  `STRATA_PRIORITY_AGING_S` (default 30 s) and class 2 after twice that, so live turns cannot starve a cold read. The
+  query hashes the prompt's first 8,192 tokens, changes no cache state (no restore, park, eviction or LRU stamp), and
+  a prompt under 512 tokens asks nothing. Decoding is never interrupted. `BYIELD` is taken only where the read has
+  boundaries: one GPU's `--batch` read is piecewise by default, while on a layer split with the pipelined groups a
+  read is one run unless `STRATA_PIPED_READ_PIECE` (or `STRATA_PIPED_CONCURRENT=1`) makes it piecewise - there the
+  `TIER` answer still orders the admission, but the running read cannot give way. Off (the default), admission order
+  and the `BYIELD` rule are byte-for-byte what they were.
 - **Each slot is a conversation cache.** A finished slot keeps what it holds (the prompt, the answer, and the
   checkpoint at the prompt's last turn boundary); the next turn of that conversation goes to that slot and the
   engine copies its state back (50-60 ms for a short conversation) instead of reading the history again - also for

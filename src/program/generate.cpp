@@ -13188,6 +13188,26 @@ int main(int argc, char** argv) {
                 } seg_plan_scope{seg_plan};
                 auto run = [&](int64_t q, int64_t r) -> bool {
                     if (planned) sp.force_chunk(plan.chunk, plan_single, plan.chunked);
+                    // A prompt read can hold the main loop for minutes: between its chunks, answer the server's
+                    // TIER questions from the lines waiting in in_lines (read-only; it never stops the read).  The
+                    // piecewise and concurrent reads already scan between pieces; this covers the single-run read,
+                    // where the answer still reaches the waiting request's entry in time to order its admission.
+                    struct TierScope {
+                        strata::prefill::Prefill& sp;
+                        ~TierScope() { sp.stop_at_chunk = nullptr; }
+                    } tier_scope{sp};
+                    sp.stop_at_chunk = [&] {
+                        std::lock_guard<std::mutex> lk(in_mu);
+                        for (auto it = in_lines.begin(); it != in_lines.end();) {
+                            if (it->rfind("TIER ", 0) == 0) {
+                                answer_tier(*it);
+                                it = in_lines.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        return false;
+                    };
                     return sp.run(ids.data() + q, r - q, q, e);
                 };
                 // (a layer split reads its stages as a pipeline over one run's chunks: beside slots a chunk at a time, with

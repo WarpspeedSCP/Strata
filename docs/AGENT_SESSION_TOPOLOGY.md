@@ -47,8 +47,9 @@ The read-only `TIER` query exposes the first of these (live 2, hot 1, cold/miss 
 prompt's first 8,192 tokens at 512-token boundaries (the key in `include/strata/core/priority.hpp`, repeated in
 `serve/server.py`) and the engine compares them with the live session, each batch slot's held ids and checkpoints, and
 the parked conversations. It changes no state, and the prompt-read loop answers it between chunks, so a live request
-can ask while a cold read holds the main loop. Disk sidecars are not walked: a disk-only match stays cold. It says
-nothing about which parked conversation belongs to which session - that is the part this note is about.
+can ask while a cold read holds the main loop. The server does not wait for the answer: the request queues at once
+and the class raises its waiting entry when it arrives. Disk sidecars are not walked: a disk-only match stays cold. It
+says nothing about which parked conversation belongs to which session - that is the part this note is about.
 
 ## What the client would need to send
 

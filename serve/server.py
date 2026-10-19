@@ -1024,10 +1024,16 @@ class StrataEngine:
                         waiter = self.priority_waiters.pop(int(f[1]), None)
                     if waiter is not None:
                         try:
-                            waiter[1] = int(f[2])
+                            cls = max(0, min(2, int(f[2])))
                         except ValueError:
-                            waiter[1] = 0
-                        waiter[0].set()
+                            cls = 0
+                        waiter["class"] = cls
+                        # the request is already waiting for the control lines: its class orders it from here
+                        with self.slot_cv:
+                            if waiter["entry"] is not None:
+                                waiter["entry"][3] = cls
+                                self.slot_cv.notify_all()
+                        waiter["event"].set()
                 continue
             if line.startswith(("BT ", "BDONE ")) and slot_q:   # --batch: a batch slot's own lines
                 try:
@@ -1287,24 +1293,30 @@ class StrataEngine:
         except (OSError, AttributeError):                # the pipe is gone (or a restart's close() took the process):
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
 
-    def priority_query(self, ids, timeout=None):
-        """The engine's live/hot/cold class for this prompt, or None after the query timeout.
+    @staticmethod
+    def _priority_probes(ids) -> list[tuple[int, int]]:
+        """The 512-token-boundary hashes of this prompt's first PRIORITY_KEY_TOKENS ids (the engine's key)."""
+        limit = min(len(ids), PRIORITY_KEY_TOKENS)
+        return [(n, priority_token_hash(ids, n))
+                for n in range(PRIORITY_PROBE_STEP, limit + 1, PRIORITY_PROBE_STEP)]
 
-        One `TIER` line of 512-token probes (the key both sides share: strata/core/priority.hpp), one idle stdin
-        write and one wait on an Event: it never holds the control lock or slot_cv, and the engine answers it
-        between the chunks of a prompt read.  None (or 0) means no class: the request queues as before."""
+    def priority_query_start(self, ids):
+        """Send this prompt's `TIER` query and return its waiter at once, or None.
+
+        The waiter is {"seq", "event", "class", "entry"}: `_pump` fills the class and, when the request already
+        waits for the control lines, raises its entry's class under slot_cv - so the request queues immediately and
+        the class takes effect whenever the engine answers (between the chunks of a prompt read, which can be
+        seconds).  None: a dead engine, or a prompt too short to classify (no probe boundary, so no conversation to
+        recognise: class 0 by absence)."""
         if not self.alive():
             return None
-        probes = []
-        limit = min(len(ids), PRIORITY_KEY_TOKENS)
-        for n in range(PRIORITY_PROBE_STEP, limit + 1, PRIORITY_PROBE_STEP):
-            probes.append((n, priority_token_hash(ids, n)))
-        if not probes:                                  # shorter than one probe: no conversation to recognise
-            return 0
+        probes = self._priority_probes(ids)
+        if not probes:
+            return None
         with self.priority_lock:
             seq = self.priority_seq
             self.priority_seq += 1
-            waiter = [threading.Event(), None]
+            waiter = {"seq": seq, "event": threading.Event(), "class": None, "entry": None}
             self.priority_waiters[seq] = waiter
         try:
             self._send("TIER %d %d %s" % (seq, len(probes), " ".join("%d:%016x" % p for p in probes)))
@@ -1312,11 +1324,31 @@ class StrataEngine:
             with self.priority_lock:
                 self.priority_waiters.pop(seq, None)
             return None
-        if not waiter[0].wait(PRIORITY_QUERY_S if timeout is None else timeout):
-            with self.priority_lock:
-                self.priority_waiters.pop(seq, None)
+        return waiter
+
+    def priority_forget(self, waiter) -> None:
+        """The request is over: a late answer must not touch its (removed) waiting entry."""
+        with self.slot_cv:
+            waiter["entry"] = None
+        with self.priority_lock:
+            self.priority_waiters.pop(waiter["seq"], None)
+
+    def priority_query(self, ids, timeout=None):
+        """The class now, waiting up to `timeout` (default STRATA_PRIORITY_QUERY_S), or None.
+
+        Service.run uses priority_query_start (no wait); this is for a caller that wants the answer in hand, and
+        for tests."""
+        if not self.alive():
             return None
-        return waiter[1]
+        if not self._priority_probes(ids):              # shorter than one probe: no conversation to recognise
+            return 0
+        waiter = self.priority_query_start(ids)
+        if waiter is None:
+            return None
+        if not waiter["event"].wait(PRIORITY_QUERY_S if timeout is None else timeout):
+            self.priority_forget(waiter)
+            return None
+        return waiter["class"]
 
     def _control(self, cancel, on_token, stop_when=None, on_quiet=None):
         """Reads the control lines of the request on them (GEN / BGEN), yielding None heartbeats.  Calls on_token(id)
@@ -1521,16 +1553,23 @@ class StrataEngine:
 
     YIELDS_MAX = 2   # #656: how often one request's prompt read gives way to a shorter waiting one
 
-    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, priority: int = 0):
+    def _take_control(self, cancel, plen: int, after_epoch: int | None = None, new: bool = False, priority: int = 0,
+                      waiter=None):
         """Waits for the control lines (one prompt read at a time), yielding None heartbeats; False when cancelled.
         `after_epoch`: a request whose read gave way lets the requests waiting then go first.
         `new`: the request's first admission (the admission order applies to these only).
-        `priority`: its engine class (--priority-admit: 2 live, 1 hot, 0 none)."""
+        `priority`: its engine class (--priority-admit: 2 live, 1 hot, 0 none).
+        `waiter`: the TIER query's waiter: this entry is registered with it, so an answer that arrives while the
+        request waits raises its class (`_pump` sets entry[3] under slot_cv) instead of being lost."""
         # (length, arrival, ordered: an admission, priority class)
         entry = [plen, time.monotonic(), new, priority]
         with self.slot_cv:
             self.waiting += 1
             self.wait_lens.append(entry)
+            if waiter is not None:
+                if waiter["class"] is not None:          # answered before this wait began
+                    entry[3] = max(0, min(2, int(waiter["class"])))
+                waiter["entry"] = entry
         beat = time.monotonic()
         try:
             while True:
@@ -1540,6 +1579,8 @@ class StrataEngine:
                     # restart is under way it keeps waiting and goes on with the new engine.
                     raise EngineDied("the engine stopped while this request waited; it was not sent")
                 with self.slot_cv:
+                    if waiter is not None and waiter["class"] is not None:
+                        entry[3] = max(0, min(2, int(waiter["class"])))
                     turn = after_epoch is None or self.ctl_epoch > after_epoch or self.waiting <= 1
                     if turn and new and self._admission_ordered_locked():
                         turn = self._admit_next() is entry
@@ -1566,6 +1607,8 @@ class StrataEngine:
                     yield None
         finally:
             with self.slot_cv:
+                if waiter is not None and waiter["entry"] is entry:
+                    waiter["entry"] = None               # (an answer after this must not touch the entry)
                 self.waiting = max(0, self.waiting - 1)
                 if entry in self.wait_lens:
                     self.wait_lens.remove(entry)
@@ -1650,15 +1693,22 @@ class StrataEngine:
         self.progress, self.progress_ms, self.reused = None, 0, 0
         born = self.gen                                 # the engine process this request is sent to
         keys = self.sampling_keys(sampling or {})
-        # --priority-admit: this request's class (Service.run put the engine's answer there; 0 = none).  It orders
-        # its admission and decides what its own prompt read gives way to - never what is read or decoded.
+        # --priority-admit: this request's class (the engine's answer; 0 = none).  It orders its admission and decides
+        # what its own prompt read gives way to - never what is read or decoded.  The query does not block: its answer
+        # may arrive while the request waits for the control lines, and live_priority() then reports it.
         priority = max(0, min(2, int((sampling or {}).get("strata_priority") or 0)))
+        waiter = (sampling or {}).get("strata_priority_waiter")
+
+        def live_priority() -> int:
+            cls = waiter.get("class") if isinstance(waiter, dict) else None
+            return max(0, min(2, int(cls))) if cls is not None else priority
+
         out: list[int] = []
         pending: list[int] = []
         prompt, left = list(ids), int(max_new)
         reused0 = None      # the first read's reused tokens: a continued leg's count includes this request's own output
         carry = {}          # #1869: the figures of the legs that ended in a hand-back to the solo path (the final DONE adds to them)
-        ok = yield from self._take_control(cancel, len(prompt), new=True, priority=priority)
+        ok = yield from self._take_control(cancel, len(prompt), new=True, priority=priority, waiter=waiter)
         if not ok:
             return
         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1671,7 +1721,7 @@ class StrataEngine:
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
                 if not holding:
-                    ok = yield from self._take_control(cancel, len(prompt))
+                    ok = yield from self._take_control(cancel, len(prompt), priority=live_priority(), waiter=waiter)
                     if not ok:
                         return
                     holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1691,7 +1741,7 @@ class StrataEngine:
                     def give_way():   # at a PP line, and between two far apart (the engine takes it at its next boundary)
                         nonlocal reserved
                         if (reserved is None and not out and not embeddings and yields < self.YIELDS_MAX and
-                                self._preemption_waiting(len(prompt), priority)):
+                                self._preemption_waiting(len(prompt), live_priority())):
                             with self.slot_cv:          # the slot the part read will wait in
                                 reserved = self.pick_slot(prompt)
                                 if reserved is not None:
@@ -1772,7 +1822,7 @@ class StrataEngine:
                             if cancel.is_set():
                                 return
                             if not holding:
-                                ok = yield from self._take_control(cancel, len(prompt))
+                                ok = yield from self._take_control(cancel, len(prompt), priority=live_priority(), waiter=waiter)
                                 if not ok:
                                     return
                                 holding, born = True, self.gen
@@ -1784,7 +1834,8 @@ class StrataEngine:
                         holding = False
                         with self.slot_cv:
                             epoch = self.ctl_epoch
-                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, priority=priority)
+                        ok = yield from self._take_control(cancel, len(prompt), after_epoch=epoch, priority=live_priority(),
+                                                         waiter=waiter)
                         if not ok:
                             return
                         holding, born = True, self.gen                  # (the engine it now has the control lines of)
@@ -1805,7 +1856,7 @@ class StrataEngine:
                     def ask():        # as give_way above, for the slot this admission reads into
                         nonlocal asked
                         if (not asked and not embeddings and yields < self.YIELDS_MAX and
-                                self._preemption_waiting(len(prompt), priority)):
+                                self._preemption_waiting(len(prompt), live_priority())):
                             self._send(f"BYIELD {slot}")
                             asked = True
                     try:
@@ -4285,26 +4336,44 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
-        # --priority-admit: one TIER query before this request queues (never a class the client sent).  None, a
-        # timeout or 0 is "no class": the request is admitted exactly as before.
+        # --priority-admit: one TIER query per request (never a class the client sent), sent without waiting: the
+        # request queues at once and its waiting entry takes the class when the engine's answer arrives (which may
+        # be one prompt chunk later).  No answer, or 0, is "no class": the request is admitted exactly as before.
         sampling = {**(sampling or {})}
         sampling.pop("strata_priority", None)       # never accept a client-supplied class
-        priority = 0
+        sampling.pop("strata_priority_waiter", None)
+        waiter = None
         if self.priority_admit:
-            query = getattr(self.engine, "priority_query", None)
-            if query is not None:
+            start = getattr(self.engine, "priority_query_start", None)
+            if start is not None:
                 try:
-                    priority = query(ids) or 0
+                    waiter = start(ids)
                 except Exception:                   # a dead engine, a broken pipe: the request is not refused for this
-                    priority = 0
-            if priority:
-                sampling["strata_priority"] = max(0, min(2, int(priority)))
+                    waiter = None
+            else:                                   # an engine wrapper without the non-blocking form
+                query = getattr(self.engine, "priority_query", None)
+                if query is not None:
+                    try:
+                        cls = query(ids) or 0
+                    except Exception:
+                        cls = 0
+                    if cls:
+                        sampling["strata_priority"] = max(0, min(2, int(cls)))
+            if waiter is not None:
+                sampling["strata_priority_waiter"] = waiter
+                if waiter["class"] is not None:     # answered already (the engine was idle)
+                    sampling["strata_priority"] = max(0, min(2, int(waiter["class"])))
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
         try:
             yield from self._run(ids, thinking, tools, max_new, sampling, cancel, force)
         finally:
+            if waiter is not None:
+                try:
+                    self.engine.priority_forget(waiter)
+                except Exception:                   # (nothing a request's end should be refused for)
+                    pass
             if ka is not None:
                 ka.release()
 
