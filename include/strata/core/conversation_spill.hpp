@@ -21,6 +21,7 @@ namespace strata::core {
 struct ConversationSpillMatch {
     std::string path;          // stage 0 session file
     uint64_t file_bytes = 0;   // all stage files together
+    uint64_t read_peak = 0;    // sum of session_read_peak_bytes for every stage file
     int64_t tokens = 0;
     bool live = false;
     bool pinned = false;       // the matched checkpoint is pinned (pin=N)
@@ -60,6 +61,9 @@ public:
                 if (hit > best.tokens) {
                     best.path = entry.session_path();
                     best.file_bytes = entry.file_bytes;
+                    best.read_peak = 0;
+                    for (uint64_t bytes : entry.stage_bytes)
+                        best.read_peak += session_read_peak_bytes(bytes);
                     best.tokens = hit;
                     best.live = live;
                     best.pinned = pinned;
@@ -91,6 +95,7 @@ private:
     struct Entry {
         std::filesystem::path stem;       // "<dir>/strata-conv-<serial>"
         uint64_t file_bytes = 0;
+        std::vector<uint64_t> stage_bytes;   // one entry per stage, in stage order
         uint64_t stages = 1;
         bool cvec = true;
         ConversationCheckpoint live_meta;  // ids + imgs only; no running state

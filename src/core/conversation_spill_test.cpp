@@ -132,6 +132,10 @@ void test_round_trip_and_reindex(const fs::path& dir, const SessionFileIdentity&
     const auto match = tier.best(prompt, {}, true);
     check(match && match.tokens == 5 && match.live && match.stages == 2, "live prefix matches the sidecar");
     check(match.file_bytes == total, "match reports all stage bytes");
+    const fs::path stage1_path = fs::path(match.path).replace_extension(".s1.sess");
+    const uint64_t expected_peak = session_read_peak_bytes((uint64_t) fs::file_size(match.path)) +
+                                   session_read_peak_bytes((uint64_t) fs::file_size(stage1_path));
+    check(match.read_peak == expected_peak, "match reports the total read peak");
     SavedConversation back;
     check(tier.load(match.path, back, default_limits(2), error), "load both stages");
     check(same_part(back, stage0), "stage 0 round-trips");
@@ -143,13 +147,13 @@ void test_round_trip_and_reindex(const fs::path& dir, const SessionFileIdentity&
     check(reopened.size() == 1 && reopened.bytes() == total, "sidecar reindex restores the entry");
     const auto again = reopened.best(prompt, {}, true);
     check(again && again.tokens == 5 && again.stages == 2, "reindexed entry still matches");
+    check(again.read_peak == expected_peak, "reindexed entry reports the same total read peak");
     SavedConversation back2;
     check(reopened.load(again.path, back2, default_limits(2), error), "reindexed entry loads");
     check(same_part(back2, stage0) && back2.stage_images.size() == 1 &&
           same_part(back2.stage_images[0], stage1), "reindexed entry bytes are identical");
 
     // A missing later stage removes the whole conversation at open, not just the stage.
-    const fs::path stage1_path = fs::path(again.path).replace_extension(".s1.sess");
     check(file_exists(stage1_path), "the later stage file exists before removal");
     fs::remove(stage1_path);
     ConversationSpillCache wiped;

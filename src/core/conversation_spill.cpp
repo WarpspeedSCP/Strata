@@ -322,6 +322,7 @@ bool ConversationSpillCache::open(const std::filesystem::path& directory, Sessio
                 const uint64_t bytes = std::filesystem::file_size(path, sec);
                 if (sec || bytes > std::numeric_limits<uint64_t>::max() - total) { missing = true; break; }
                 total += bytes;
+                entry.stage_bytes.push_back(bytes);
             }
             if (missing || total == 0 || total > budget_) {
                 std::string remove_error;
@@ -417,6 +418,7 @@ bool ConversationSpillCache::spill(const SavedConversation& image, std::string& 
 
     std::filesystem::path stem;
     uint64_t total = 0;
+    std::vector<uint64_t> stage_bytes;
     try {
         stem = next_stem();
         SessionWriteOptions options;
@@ -444,10 +446,12 @@ bool ConversationSpillCache::spill(const SavedConversation& image, std::string& 
                 return false;
             }
             total += bytes;
+            stage_bytes.push_back(bytes);
         }
         Entry entry;
         entry.stem = stem;
         entry.file_bytes = total;
+        entry.stage_bytes = std::move(stage_bytes);
         entry.stages = stages;
         entry.cvec = image.cvec;
         entry.live_meta.ids = image.live.ids;
