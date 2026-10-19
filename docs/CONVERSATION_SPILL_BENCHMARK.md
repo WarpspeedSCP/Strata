@@ -431,6 +431,36 @@ Do not promise:
 
 ### Next
 
-The remaining restore ceiling is the full `SavedConversation` K/V allocation in `session_file_read`. The next design is a streamed reader plus a write-back hot/cold cache: RAM holds hot conversations, disk is written on eviction and clean shutdown, and a disk restore streams directly to the GPUs. That removes the 4.2–7.3 GB restore allocation. It is tracked separately from this change.
+The remaining restore ceiling is the full `SavedConversation` K/V allocation in `session_file_read`. The streamed reader below removes it; the write-back hot/cold cache remains the policy.
 
 Session-tree dispatch and retention are recorded in [AGENT_SESSION_TOPOLOGY.md](AGENT_SESSION_TOPOLOGY.md). That idea is shelved until clients send session and parent identity; without it the server cannot tell a blocked parent from an independent request.
+
+## Streamed restore
+
+The streamed restore is implemented on this branch. It has two passes over each stage file:
+
+1. `session_file_verify` reads the header, identity, metadata, K/V headers, and trailer hash, but allocates no K/V. It returns metadata and one header per K/V layer.
+2. `session_file_stream` reopens the immutable file, skips the metadata, compares each K/V header to the verified header, and passes each layer to `conversation_kv_restore_stream`, which copies through a 16 MiB host buffer straight into the destination `QsaState`.
+
+`ConversationSpillCache::prepare_stream` admits the sum of the streamed metadata peaks once, before any stage metadata is allocated. `load_stream` promotes the entry only after every stage streamed successfully. A selected entry is guarded against `drop_superseded` and budget eviction while the outgoing conversation is parked. `generate.cpp` uses only this path for disk restores; the old full-image `session_file_read`/`ConversationSpillCache::load` remains for tests and other callers.
+
+### Measurements
+
+The high-context cases are synthetic two-conversation runs made with `tools/switch_bench.py --targets A,B --max-new 4 --arms new-disk`, the same model/config, `--resident-budget-gib 36 --vram-reserve-later-mib 988`, and the spill directory on the NVMe (`TMPDIR=/home/wscp/Strata-data/tmp`). The harness builds each prompt from a shared system part plus a per-conversation marker, so the 3,106-token shared root is reused while the rest is unique. The 131K and 182K runs override `--max-context` to a value just above the target (131100 and 182100); the 262K run uses `--max-context 262144`.
+
+| Case | Result |
+|---|---|
+| 131K synthetic, 15,360 MiB / 1 slot | Cold 92.91 s and 95.29 s. Revisits restored 130,995 and 131,026 tokens in 2.72–3.43 s. Two streamed disk restores, 1.63–1.65 s of the revisit; peak RSS `44,476,280 KiB`. |
+| 182K/172K synthetic | Cold 128.79 s and 120.65 s. Revisits restored 172,019–182,052 tokens in 6.62–7.26 s. Four streamed disk restores, 2.03–2.19 s each; 6.0 GB on disk; peak RSS `44,831,848 KiB`. |
+| 262K synthetic, `--max-context 262144` | Cold 192.64 s and 193.05 s. Revisits restored 262,001–262,042 tokens in 9.02–14.19 s. Four streamed disk restores, 2.92–3.02 s each; the two-stage file is 7,838 MiB; peak RSS `44,856,940 KiB`. |
+| Layer-split spill smoke | `tools/spill_test.py`: 1,257 tokens reused, follow-up token IDs identical, streamed restore in 98.5 ms; 228 MiB file. |
+| Default 3K control | `old-default` and `new-default` outputs identical; no `conversation cache disk` line. |
+| Unit tests | `conversation_file_test` 218 checks; `conversation_snapshot_test` 4,845; `conversation_spill_test` 109; `conversation_cache_test` passes. |
+
+The 262K restore raised peak RSS by about 0.38 GiB over the 131K run, not by the full 7.8 GiB image. The earlier 131K target and the full-image refusal results above describe the old reader. The streamed path restores at 262K under the same 36 GiB resident budget, with the 1,024 MiB floor and `--vram-reserve-later-mib 988`.
+
+Do not promise:
+
+- A restore when the metadata alone (about 0.8 GiB at 262K) does not fit beside the floor.
+- Write-through disk writes; the cache remains write-back and writes on eviction, direct spill, and clean shutdown.
+- Request prioritization, preemption, or session-tree dispatch; those are separate scheduling changes.
