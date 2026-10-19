@@ -1,0 +1,275 @@
+// CPU-only tests for the disk spill tier (include/strata/core/conversation_spill.hpp): stage files, sidecar
+// matching, reindexing, cleanup, budget eviction, checkpoint trimming, and the RAM cache's spill callback.
+// Built with -DSTRATA_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
+#include "strata/core/conversation_spill.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+using namespace strata::core;
+namespace fs = std::filesystem;
+
+namespace {
+
+int checks = 0;
+void check(bool ok, const char* label) {
+    ++checks;
+    if (!ok) { std::fprintf(stderr, "FAIL: %s\n", label); std::exit(1); }
+}
+
+ConversationBuffer pattern(size_t n, uint8_t seed) {
+    ConversationBuffer b;
+    b.resize(n);
+    b.visit(0, n, [&](uint8_t* p, size_t c, size_t at) {
+        for (size_t i = 0; i < c; ++i) p[i] = uint8_t((at + i) * 131u + seed);
+        return true;
+    });
+    return b;
+}
+
+std::vector<uint8_t> bytes_of(size_t n, uint8_t seed) {
+    std::vector<uint8_t> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = uint8_t(i * 7u + seed);
+    return v;
+}
+
+ConversationCheckpoint checkpoint(const std::vector<int32_t>& ids, uint8_t seed) {
+    ConversationCheckpoint c;
+    c.ids = ids;
+    c.gdn = bytes_of(257, seed);
+    c.ple = bytes_of(73, seed + 1);
+    c.tails = bytes_of(41, seed + 2);
+    c.dead = bytes_of(17, seed + 3);
+    c.block_pos = bytes_of(8, seed + 4);
+    c.used = 100 + seed;
+    return c;
+}
+
+SavedConversation part(const std::vector<int32_t>& ids, int64_t lo, int64_t hi, uint8_t seed,
+                       const std::vector<size_t>& checkpoint_lengths = {}, size_t pinned = SIZE_MAX) {
+    SavedConversation s;
+    for (size_t i = 0; i < s.geometry.size(); ++i) s.geometry[i] = int64_t(200 + i);
+    s.layer_lo = lo;
+    s.layer_hi = hi;
+    s.cvec = true;
+    s.live = checkpoint(ids, seed);
+    for (size_t i = 0; i < checkpoint_lengths.size(); ++i) {
+        std::vector<int32_t> prefix(ids.begin(), ids.begin() + (std::ptrdiff_t) checkpoint_lengths[i]);
+        s.checkpoints.push_back(checkpoint(prefix, uint8_t(seed + 10 + i)));
+        s.checkpoints.back().pinned = i == pinned;
+    }
+    ConversationKv kv;
+    kv.format = 2;
+    kv.cells = (int64_t) ids.size();
+    kv.heads = 1;
+    kv.head_dim = 8;
+    kv.page_size = 4;
+    kv.pooled_rows = 2;
+    kv.idx_dim = 4;
+    kv.k = pattern(64, seed + 20);
+    kv.v = pattern(64, seed + 21);
+    kv.k_scale = pattern(16, seed + 22);
+    kv.v_scale = pattern(16, seed + 23);
+    kv.pooled = pattern(16, seed + 24);
+    s.kv.push_back(std::move(kv));
+    return s;
+}
+
+bool same_checkpoint(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
+    return a.ids == b.ids && a.imgs == b.imgs && a.gdn == b.gdn && a.ple == b.ple && a.tails == b.tails &&
+           a.dead == b.dead && a.block_pos == b.block_pos && a.used == b.used && a.pinned == b.pinned &&
+           a.stage_parts.empty() && b.stage_parts.empty();
+}
+
+bool same_kv(const ConversationKv& a, const ConversationKv& b) {
+    return a.format == b.format && a.cells == b.cells && a.heads == b.heads && a.head_dim == b.head_dim &&
+           a.page_size == b.page_size && a.pooled_rows == b.pooled_rows && a.idx_dim == b.idx_dim &&
+           a.k == b.k && a.v == b.v && a.k_scale == b.k_scale && a.v_scale == b.v_scale && a.pooled == b.pooled;
+}
+
+bool same_part(const SavedConversation& a, const SavedConversation& b) {
+    if (a.geometry != b.geometry || a.layer_lo != b.layer_lo || a.layer_hi != b.layer_hi || a.cvec != b.cvec ||
+        !same_checkpoint(a.live, b.live) || a.checkpoints.size() != b.checkpoints.size() ||
+        a.kv.size() != b.kv.size()) return false;
+    for (size_t i = 0; i < a.checkpoints.size(); ++i)
+        if (!same_checkpoint(a.checkpoints[i], b.checkpoints[i])) return false;
+    for (size_t i = 0; i < a.kv.size(); ++i)
+        if (!same_kv(a.kv[i], b.kv[i])) return false;
+    return true;
+}
+
+bool file_exists(const fs::path& p) {
+    std::error_code ec;
+    return fs::exists(p, ec) && !ec;
+}
+
+std::vector<SessionReadLimits> default_limits(size_t stages) {
+    return std::vector<SessionReadLimits>(stages);
+}
+
+void test_round_trip_and_reindex(const fs::path& dir, const SessionFileIdentity& id) {
+    const std::vector<int32_t> ids{11, 12, 13, 14, 15};
+    SavedConversation stage0 = part(ids, 0, 2, 3, {2, 4}, 0);
+    SavedConversation stage1 = part(ids, 2, 4, 30, {2, 4}, SIZE_MAX);
+    stage0.stage_images.push_back(stage1);
+
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error), "open a spill directory");
+    check(tier.enabled(), "spill directory is enabled");
+    check(tier.spill(stage0, error), "spill two stages");
+    check(error.empty(), "spill leaves no error");
+    check(tier.size() == 1, "one spilled conversation");
+    const uint64_t total = tier.bytes();
+    check(total > 0, "spill reports bytes");
+
+    const std::vector<int32_t> prompt{11, 12, 13, 14, 15, 16};
+    const auto match = tier.best(prompt, {}, true);
+    check(match && match.tokens == 5 && match.live && match.stages == 2, "live prefix matches the sidecar");
+    check(match.file_bytes == total, "match reports all stage bytes");
+    SavedConversation back;
+    check(tier.load(match.path, back, default_limits(2), error), "load both stages");
+    check(same_part(back, stage0), "stage 0 round-trips");
+    check(back.stage_images.size() == 1 && same_part(back.stage_images[0], stage1), "stage 1 round-trips");
+    check(back.checkpoints[0].pinned && !back.checkpoints[1].pinned, "pinned flag is restored from the sidecar");
+
+    ConversationSpillCache reopened;
+    check(reopened.open(dir, id, 8u << 20, error), "reopen the spill directory");
+    check(reopened.size() == 1 && reopened.bytes() == total, "sidecar reindex restores the entry");
+    const auto again = reopened.best(prompt, {}, true);
+    check(again && again.tokens == 5 && again.stages == 2, "reindexed entry still matches");
+    SavedConversation back2;
+    check(reopened.load(again.path, back2, default_limits(2), error), "reindexed entry loads");
+    check(same_part(back2, stage0) && back2.stage_images.size() == 1 &&
+          same_part(back2.stage_images[0], stage1), "reindexed entry bytes are identical");
+
+    // A missing later stage removes the whole conversation at open, not just the stage.
+    const fs::path stage1_path = fs::path(again.path).replace_extension(".s1.sess");
+    check(file_exists(stage1_path), "the later stage file exists before removal");
+    fs::remove(stage1_path);
+    ConversationSpillCache wiped;
+    check(wiped.open(dir, id, 8u << 20, error), "open after a stage loss");
+    check(wiped.size() == 0, "a conversation with a missing stage is not indexed");
+    check(wiped.stale_files_wiped() >= 1, "the stale stage set is counted");
+    check(!file_exists(again.path), "stage 0 of the broken conversation is removed");
+    check(!file_exists(fs::path(again.path).replace_extension(".meta")), "its sidecar is removed");
+}
+
+void test_best_prefers_checkpoint_and_cvec(const fs::path& dir, const SessionFileIdentity& id) {
+    const std::vector<int32_t> ids{21, 22, 23, 24, 25, 26};
+    SavedConversation image = part(ids, 0, 2, 7, {2, 4});
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error) && tier.spill(image, error), "spill for checkpoint matching");
+
+    const std::vector<int32_t> edited{21, 22, 23, 24, 99, 100};
+    const auto checkpoint = tier.best(edited, {}, true);
+    check(checkpoint && checkpoint.tokens == 4 && !checkpoint.live && checkpoint.deepest == 4,
+          "an edited tail resumes at the deepest held checkpoint");
+    check(!checkpoint.pinned, "an unpinned checkpoint match is not a taking match");
+    const auto live = tier.best(std::vector<int32_t>{21, 22, 23, 24, 25, 26, 27}, {}, true);
+    check(live && live.tokens == 6 && live.live && live.deepest == 4, "the exact live state is a taking match");
+    const auto cvec_other = tier.best(std::vector<int32_t>{21, 22, 23, 24, 25, 26, 27}, {}, false);
+    check(!cvec_other, "a different control-vector mode does not match");
+    const auto exact = tier.best(ids, {}, true);
+    check(exact && exact.tokens == 4 && !exact.live,
+          "the live state is not reusable without a next token; a shallower checkpoint is");
+}
+
+void test_budget_eviction(const fs::path& dir, const SessionFileIdentity& id) {
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error), "open for two spills");
+    SavedConversation a = part({31, 32, 33, 34}, 0, 2, 40);
+    SavedConversation b = part({41, 42, 43, 44, 45}, 0, 2, 50);
+    check(tier.spill(a, error) && tier.spill(b, error), "spill two conversations");
+    check(tier.size() == 2, "both conversations are indexed");
+    const uint64_t total = tier.bytes();
+    const auto match_a = tier.best(std::vector<int32_t>{31, 32, 33, 34, 35}, {}, true);
+    const auto match_b = tier.best(std::vector<int32_t>{41, 42, 43, 44, 45, 46}, {}, true);
+    check(match_a && match_b, "both conversations match before eviction");
+
+    ConversationSpillCache tight;
+    check(tight.open(dir, id, total - 1, error), "reopen with a budget below the two files together");
+    check(tight.size() == 1, "the tighter budget evicts the oldest entry");
+    check(tight.disk_evictions() == 1, "the eviction is counted");
+    check(!file_exists(match_a.path) && !file_exists(fs::path(match_a.path).replace_extension(".meta")),
+          "every file of the evicted conversation is removed");
+    check(file_exists(match_b.path), "the newer conversation's stage file stays");
+}
+
+void test_trim(const fs::path& dir, const SessionFileIdentity& id) {
+    std::vector<int32_t> ids;
+    for (int32_t i = 0; i < 40; ++i) ids.push_back(51 + i);
+    SavedConversation image = part(ids, 0, 2, 60, {10, 20, 30, 40}, 1);
+    SavedConversation later = part(ids, 2, 4, 70, {10, 20, 30, 40}, 1);
+    image.stage_images.push_back(later);
+    conversation_spill_trim_checkpoints(image);
+    check(image.checkpoints.size() == 3, "trim keeps the shallowest, deepest and pinned checkpoints");
+    check(image.checkpoints[0].ids.size() == 10 && image.checkpoints[1].ids.size() == 20 &&
+          image.checkpoints[2].ids.size() == 40, "trim preserves their original order");
+    check(image.stage_images.size() == 1 && image.stage_images[0].checkpoints.size() == 3 &&
+          image.stage_images[0].checkpoints[0].ids.size() == 10 &&
+          image.stage_images[0].checkpoints[1].ids.size() == 20 &&
+          image.stage_images[0].checkpoints[2].ids.size() == 40,
+          "trim removes the same positions from every stage");
+
+    SavedConversation unpinned = part(ids, 0, 2, 80, {10, 20, 30, 40});
+    conversation_spill_trim_checkpoints(unpinned);
+    check(unpinned.checkpoints.size() == 2 && unpinned.checkpoints[0].ids.size() == 10 &&
+          unpinned.checkpoints[1].ids.size() == 40, "without a pin it keeps two positions");
+
+    SavedConversation mismatched = part(ids, 0, 2, 90, {10, 20, 30, 40});
+    mismatched.stage_images.push_back(part(ids, 2, 4, 91, {10, 20, 30}));
+    conversation_spill_trim_checkpoints(mismatched);
+    check(mismatched.checkpoints.size() == 4 && mismatched.stage_images[0].checkpoints.size() == 3,
+          "a stage with a different chain leaves every chain untrimmed");
+
+    (void) dir;
+    (void) id;
+}
+
+void test_cache_callback(const fs::path& dir, const SessionFileIdentity& id) {
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error), "open for the RAM-cache callback");
+    SavedConversation a = part({61, 62, 63, 64}, 0, 2, 100);
+    SavedConversation b = part({71, 72, 73, 74, 75}, 0, 2, 110);
+    ConversationCache cache(a.bytes() + b.bytes() + 4096, 1);
+    bool spilled = false;
+    cache.set_spill([&](SavedConversation&& image) {
+        std::string spill_error;
+        check(tier.spill(image, spill_error), "the cache callback spills an evicted image");
+        spilled = true;
+    });
+    check(cache.put(std::move(a)), "park the first conversation");
+    check(cache.put(std::move(b)), "park the second, evicting the first");
+    check(spilled && cache.size() == 1 && cache.evictions() == 1, "make_room called the spill callback");
+    const auto hit = tier.best(std::vector<int32_t>{61, 62, 63, 64, 65}, {}, true);
+    check(hit && hit.tokens == 4, "the evicted conversation is on disk");
+
+    check(cache.spill_all() == 1, "shutdown spills the remaining parked conversation");
+    check(cache.size() == 0 && tier.size() == 2, "spill_all hands every entry to the disk tier");
+}
+
+} // namespace
+
+int main() {
+    const fs::path root = fs::temp_directory_path() / ("strata-spill-test-" + std::to_string(
+        std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::create_directories(root);
+    const SessionFileIdentity id{0x123456789abcdef0ull, 0x0fedcba987654321ull};
+    test_round_trip_and_reindex(root / "round", id);
+    test_best_prefers_checkpoint_and_cvec(root / "best", id);
+    test_budget_eviction(root / "budget", id);
+    test_trim(root / "trim", id);
+    test_cache_callback(root / "callback", id);
+    fs::remove_all(root);
+    std::printf("conversation_spill_test: %d checks passed\n", checks);
+    return 0;
+}
