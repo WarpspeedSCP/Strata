@@ -174,6 +174,10 @@ struct SessionKvSource {
     std::function<bool(size_t part, size_t offset, void* dst, size_t n)> read;
     std::function<std::string()> error;
 };
+// One K/V layer's metadata and byte sizes, without its data.  Built by session_file_verify and accepted by
+// session_file_stream.  read/error are empty in a returned header.
+using SessionKvHeader = SessionKvSource;
+
 // `meta` carries everything but the K/V (meta.kv must be empty); `kv` supplies the layers in order.
 bool session_file_write(const std::string& path, const SavedConversation& meta, const std::vector<SessionKvSource>& kv,
                         const SessionFileIdentity& id, size_t& bytes, std::string& error,
@@ -228,12 +232,28 @@ uint64_t session_read_max_file_bytes(const SessionReadLimits& limits);
 // What the RAM preflight is asked for a file of `file_bytes`: the parsed image (about the payload), the 16 MiB read
 // buffer, and the per-allocation overhead of its arrays (a page per 16 MiB segment plus the small vectors).
 uint64_t session_read_peak_bytes(uint64_t file_bytes);
+// What the streamed-read preflight is asked for: the metadata image (live + checkpoints + ids/images), the per-layer
+// headers, the 16 MiB read buffer, and the small vectors.  It does not include K/V bytes.
+uint64_t session_stream_read_peak_bytes(const SessionReadLimits& limits);
 // Full validation (a regular file with one link, size, header, identity, bounded parse, payload hash) before `image`
 // is replaced.  The file is opened without following a symbolic link (or a reparse point) at its name, and the checks
 // are made on the opened handle.  On failure `image` is unchanged and `status->error` says what kind of failure.
 bool session_file_read(const std::string& path, const SessionFileIdentity& id, SavedConversation& image,
                        size_t& bytes, std::string& error, const SessionReadLimits& limits = {},
                        SessionStatus* status = nullptr);
+// Pass 1: validate the header, identity, bounds, metadata, K/V headers, and trailer hash without allocating K/V.
+// `meta` has an empty kv; `headers` has one entry per K/V layer in file order.
+bool session_file_verify(const std::string& path, const SessionFileIdentity& id,
+                         const SessionReadLimits& limits, SavedConversation& meta,
+                         std::vector<SessionKvSource>& headers, std::string& error,
+                         SessionStatus* status = nullptr);
+// Pass 2: validate the header and trailer again, skip the metadata, compare every K/V header to `expected`, and
+// pass each layer to `layer`.  It does not build a SavedConversation.
+bool session_file_stream(const std::string& path, const SessionFileIdentity& id,
+                         const SessionReadLimits& limits,
+                         const std::vector<SessionKvSource>& expected,
+                         const std::function<bool(size_t layer, const SessionKvSource& source)>& layer,
+                         std::string& error, SessionStatus* status = nullptr);
 
 // The folder the free-space preflight asks about for `path`, by the rules of Windows or of POSIX (exposed so both can
 // be tested anywhere).  Windows: backslashes and a trailing backslash, as GetDiskFreeSpaceExW requires for a UNC

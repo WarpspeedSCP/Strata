@@ -190,6 +190,109 @@ int main() {
         check(read == written, "read reports the file size");
         check(same(original, back), "round trip is identical");
     }
+    // pass 1 validates everything without K/V; pass 2 streams the same layers back
+    {
+        const std::vector<char> good_image = slurp(good);
+        SessionReadLimits vlim;
+        vlim.max_tokens = 2000;
+        vlim.max_checkpoints = 4;
+        vlim.max_kv_layers = original.kv.size();
+        vlim.max_state_bytes = {8192, 1024, 1024, 1024, 64};
+        vlim.max_kv_bytes.resize(original.kv.size());
+        for (size_t i = 0; i < original.kv.size(); ++i) {
+            const std::array<const ConversationBuffer*, 5> parts = {&original.kv[i].k, &original.kv[i].v,
+                &original.kv[i].k_scale, &original.kv[i].v_scale, &original.kv[i].pooled};
+            for (size_t part = 0; part < 5; ++part) vlim.max_kv_bytes[i][part] = parts[part]->size();
+        }
+        bool admitted = false;
+        uint64_t admitted_bytes = 0;
+        vlim.admit = [&](uint64_t need, std::string&) {
+            admitted = true;
+            admitted_bytes = need;
+            return true;
+        };
+        SavedConversation meta;
+        std::vector<SessionKvSource> headers;
+        SessionStatus st;
+        const bool verified = session_file_verify(good.string(), id, vlim, meta, headers, error, &st);
+        if (!verified) std::fprintf(stderr, "verify error: %s\n", error.c_str());
+        check(verified, "verify succeeds");
+        check(st.error == SessionError::none, "verify leaves no error");
+        check(admitted && admitted_bytes == session_stream_read_peak_bytes(vlim),
+              "verify admits the streamed peak, not the full image");
+        check(headers.size() == original.kv.size(), "verify returns one header per K/V layer");
+        check(meta.kv.empty(), "verify returns metadata without K/V");
+        check(meta.geometry == original.geometry && meta.layer_lo == original.layer_lo &&
+              meta.layer_hi == original.layer_hi && meta.cvec == original.cvec,
+              "verify returns the same metadata");
+        check(same_checkpoint(meta.live, original.live) && meta.checkpoints.size() == original.checkpoints.size() &&
+              same_checkpoint(meta.checkpoints[0], original.checkpoints[0]) &&
+              same_checkpoint(meta.checkpoints[1], original.checkpoints[1]),
+              "verify returns the same checkpoints");
+
+        std::vector<ConversationKv> rebuilt;
+        const bool streamed = session_file_stream(
+            good.string(), id, vlim, headers,
+            [&](size_t, const SessionKvSource& src) {
+                ConversationKv k;
+                k.format = src.format;
+                k.cells = src.cells;
+                k.heads = src.heads;
+                k.head_dim = src.head_dim;
+                k.page_size = src.page_size;
+                k.pooled_rows = src.pooled_rows;
+                k.idx_dim = src.idx_dim;
+                const std::array<ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                for (size_t part = 0; part < 5; ++part) {
+                    const size_t n = src.sizes[part];
+                    if (n == 0) {
+                        if (!src.read(part, 0, nullptr, 0)) return false;
+                        continue;
+                    }
+                    parts[part]->resize(n);
+                    if (!parts[part]->visit(0, n, [&](uint8_t* p, size_t c, size_t at) {
+                            return src.read(part, at, p, c);
+                        })) return false;
+                }
+                rebuilt.push_back(std::move(k));
+                return true;
+            }, error);
+        check(streamed, "stream succeeds");
+        SavedConversation from_stream = meta;
+        from_stream.kv = std::move(rebuilt);
+        check(same(original, from_stream), "streamed layers equal the saved image");
+
+        std::vector<char> bad = good_image;
+        bad[64 + 1000000] ^= 1;   // inside the first K/V layer's data
+        const fs::path bad_path = dir / "flip_verify.bin";
+        spit(bad_path, bad);
+        SavedConversation bad_meta;
+        std::vector<SessionKvSource> bad_headers;
+        check(!session_file_verify(bad_path.string(), id, vlim, bad_meta, bad_headers, error),
+              "verify rejects a flipped payload byte");
+        check(error.find("checksum") != std::string::npos, "verify reports the checksum failure");
+        check(bad_meta.kv.empty() && bad_headers.empty(), "failed verify leaves its outputs empty");
+
+        const fs::path cut = dir / "cut_verify.bin";
+        spit(cut, std::vector<char>(good_image.begin(), good_image.end() - 1));
+        check(!session_file_verify(cut.string(), id, vlim, bad_meta, bad_headers, error),
+              "verify rejects a truncated file");
+
+        auto bad_sizes = headers;
+        ++bad_sizes[0].sizes[0];
+        size_t stream_calls = 0;
+        check(!session_file_stream(good.string(), id, vlim, bad_sizes,
+                                   [&](size_t, const SessionKvSource&) { ++stream_calls; return true; }, error),
+              "stream rejects a changed size before the callback");
+        check(stream_calls == 0, "changed size fails before any layer callback");
+
+        size_t unconsumed_calls = 0;
+        check(!session_file_stream(good.string(), id, vlim, headers,
+                                   [&](size_t, const SessionKvSource&) { ++unconsumed_calls; return true; }, error),
+              "stream rejects an unconsumed layer");
+        check(unconsumed_calls == 1 && error.find("not consumed") != std::string::npos,
+              "stream reports an unconsumed layer");
+    }
     // writing twice produces the same bytes (deterministic format)
     {
         const fs::path again = dir / "again.bin";
