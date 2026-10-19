@@ -3189,6 +3189,7 @@ class Service:
         self.config_effort = None                     # #1641: the config's "reasoning_effort": the level for requests with none
         self.keep_awake = None                        # #1727 (opt-in): serve.keepawake.KeepAwake, the config's "prevent_sleep"
         self.fifo = threading.Lock()
+        self.priority_admit = False                   # opt-in; needs parallel requests and an engine TIER query
         self.slot_save_path = None                    # --slot-save-path: /slots/0?action=save|restore (off when None)
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
@@ -4244,6 +4245,20 @@ class Service:
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None) -> Iterator[tuple[str, object]]:
         """The request's events (see _run); with "prevent_sleep" in the config, the PC stays awake while it runs or waits."""
+        # --priority-admit: one TIER query before this request queues (never a class the client sent).  None, a
+        # timeout or 0 is "no class": the request is admitted exactly as before.
+        sampling = {**(sampling or {})}
+        sampling.pop("strata_priority", None)       # never accept a client-supplied class
+        priority = 0
+        if self.priority_admit:
+            query = getattr(self.engine, "priority_query", None)
+            if query is not None:
+                try:
+                    priority = query(ids) or 0
+                except Exception:                   # a dead engine, a broken pipe: the request is not refused for this
+                    priority = 0
+            if priority:
+                sampling["strata_priority"] = max(0, min(2, int(priority)))
         ka = self.keep_awake
         if ka is not None:
             ka.acquire()
@@ -6887,6 +6902,9 @@ def main() -> int:
     ap.add_argument("--fit-max-tokens", action="store_true",
                     help="clamp max_tokens to the remaining context instead of rejecting the request "
                          "(default: reject with 400, like llama.cpp; also \"fit_max_tokens\": true in the config)")
+    ap.add_argument("--priority-admit", action="store_true",
+                    help="live/hot request priority and prompt-read preemption (needs parallel requests; "
+                         "also \"priority_admit\": true in the config)")
     ap.add_argument("--api-key", default=os.environ.get("STRATA_API_KEY", ""),
                     help="require this key on /v1/* (Authorization: Bearer ... or x-api-key); also $STRATA_API_KEY. "
                          "Several keys: separate them with commas (key1,key2), as llama.cpp does")
@@ -7049,6 +7067,13 @@ def main() -> int:
                   "Chat settings shared with other apps, can set its own)", flush=True)
     svc.codex_thread_titles = cfg.get("codex_thread_titles") is True    # #923: opt-in, off by default
     svc.codex_compaction_cache = cfg.get("codex_compaction_cache") is True   # #924: opt-in, off by default
+    svc.priority_admit = a.priority_admit or cfg.get("priority_admit") is True   # opt-in, off by default
+    if svc.priority_admit and (not getattr(engine, "batch", 0) or not hasattr(engine, "priority_query")):
+        print("[strata] request priority needs parallel requests (--batch) and a Strata engine; ignored", flush=True)
+        svc.priority_admit = False
+    elif svc.priority_admit:
+        print("[strata] request priority on: engine TIER live/hot classes; prompt reads yield at chunk "
+              "boundaries", flush=True)
     try:
         svc.set_aliases(cfg.get("aliases"))             # #297: other names the model answers to
     except ValueError as e:
