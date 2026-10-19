@@ -255,6 +255,7 @@ bool ConversationSpillCache::commit_entry(Entry& entry, uint64_t total, std::str
         remove_stem_files(stem, stages);
         return false;
     }
+    entry.last_used = ++clock_;
     try {
         entries_.push_back(std::move(entry));
     } catch (const std::bad_alloc&) {
@@ -319,6 +320,7 @@ bool ConversationSpillCache::open(const std::filesystem::path& directory, Sessio
     entries_.clear();
     bytes_ = 0;
     serial_ = 0;
+    clock_ = 0;
     directory_ = directory;
     identity_ = identity;
     budget_ = budget_bytes;
@@ -392,6 +394,7 @@ bool ConversationSpillCache::open(const std::filesystem::path& directory, Sessio
                 continue;
             }
             entry.file_bytes = total;
+            entry.last_used = ++clock_;
             entries_.push_back(std::move(entry));
             bytes_ += total;
             enforce_budget();
@@ -427,7 +430,7 @@ bool ConversationSpillCache::open(const std::filesystem::path& directory, Sessio
 }
 
 bool ConversationSpillCache::load(const std::string& path, SavedConversation& image,
-                                  const std::vector<SessionReadLimits>& limits, std::string& error) const {
+                                  const std::vector<SessionReadLimits>& limits, std::string& error) {
     if (!enabled_) { error = "spill cache is disabled"; return false; }
     auto found = std::find_if(entries_.begin(), entries_.end(),
                               [&](const Entry& entry) { return entry.session_path() == path; });
@@ -452,6 +455,7 @@ bool ConversationSpillCache::load(const std::string& path, SavedConversation& im
         for (auto& c : image.checkpoints)
             for (const auto& saved : found->checkpoints)
                 if (saved.pinned && saved.length == c.ids.size()) { c.pinned = true; break; }
+        found->last_used = ++clock_;
         return true;
     } catch (const std::bad_alloc&) {
         image = {};
@@ -629,10 +633,13 @@ void ConversationSpillCache::enforce_budget() {
     for (int pass = 0; pass < 2; ++pass) {
         while (bytes_ > budget_ || entries_.size() > kMaxSidecarEntries) {
             size_t victim = SIZE_MAX;
+            uint64_t oldest = std::numeric_limits<uint64_t>::max();
             for (size_t i = 0; i < entries_.size(); ++i) {
                 if ((pass == 0) == entries_[i].pinned()) continue;   // pass 0: ordinary, pass 1: pinned
-                victim = i;
-                break;
+                if (entries_[i].last_used < oldest) {
+                    oldest = entries_[i].last_used;
+                    victim = i;
+                }
             }
             if (victim == SIZE_MAX) break;
             Entry entry = std::move(entries_[victim]);

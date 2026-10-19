@@ -323,6 +323,53 @@ void test_source_spill(const fs::path& dir, const SessionFileIdentity& id) {
           "source spill keeps the checkpoint metadata");
 }
 
+void test_lru_eviction(const fs::path& dir, const SessionFileIdentity& id) {
+    ConversationSpillCache measure;
+    std::string error;
+    check(measure.open(dir / "measure", id, 8u << 20, error), "open to measure one spill");
+    SavedConversation a = part({31, 32, 33, 34}, 0, 2, 40);
+    SavedConversation b = part({41, 42, 43, 44}, 0, 2, 50);
+    SavedConversation c = part({51, 52, 53, 54}, 0, 2, 60);
+    SavedConversation d = part({61, 62, 63, 64}, 0, 2, 70);
+    check(measure.spill(a, error), "measure one spill");
+    const uint64_t unit = measure.bytes();
+    check(unit > 0, "a spill has a size");
+
+    ConversationSpillCache tier;
+    check(tier.open(dir / "lru", id, unit * 3, error), "open for three spills");
+    check(tier.spill(a, error) && tier.spill(b, error) && tier.spill(c, error), "spill three conversations");
+    check(tier.size() == 3, "three conversations fit");
+    const auto match_b = tier.best(std::vector<int32_t>{41, 42, 43, 44, 45}, {}, true);
+    SavedConversation loaded;
+    check(match_b && tier.load(match_b.path, loaded, default_limits(1), error),
+          "load the middle conversation");
+    check(tier.spill(d, error), "spill a fourth conversation");
+    check(tier.size() == 3, "the fourth spill evicts one entry");
+    check(!tier.best(std::vector<int32_t>{31, 32, 33, 34, 35}, {}, true),
+          "the least recently used conversation is evicted");
+    check(tier.best(std::vector<int32_t>{41, 42, 43, 44, 45}, {}, true) &&
+          tier.best(std::vector<int32_t>{51, 52, 53, 54, 55}, {}, true) &&
+          tier.best(std::vector<int32_t>{61, 62, 63, 64, 65}, {}, true),
+          "the loaded and newer conversations stay");
+}
+
+void test_duplicate_spill(const fs::path& dir, const SessionFileIdentity& id) {
+    const std::vector<int32_t> ids{71, 72, 73, 74, 75};
+    SavedConversation a = part(ids, 0, 2, 80, {2, 4});
+    SavedConversation b = part(ids, 0, 2, 90, {2, 4});
+    ConversationSpillCache tier;
+    std::string error;
+    check(tier.open(dir, id, 8u << 20, error), "open for duplicate spills");
+    check(tier.spill(a, error), "spill the first copy");
+    const auto first = tier.best(std::vector<int32_t>{71, 72, 73, 74, 75, 76}, {}, true);
+    check(first && tier.size() == 1, "the first copy is indexed");
+    check(tier.spill(b, error), "spill the newer copy");
+    check(tier.size() == 1, "the newer copy replaces the first");
+    check(!file_exists(first.path), "the first copy's files are removed");
+    const auto second = tier.best(std::vector<int32_t>{71, 72, 73, 74, 75, 76}, {}, true);
+    check(second && second.tokens == 5, "the newer copy still matches");
+}
+
 void test_cache_callback(const fs::path& dir, const SessionFileIdentity& id) {
     ConversationSpillCache tier;
     std::string error;
@@ -359,6 +406,8 @@ int main() {
     test_budget_eviction(root / "budget", id);
     test_trim(root / "trim", id);
     test_source_spill(root / "source", id);
+    test_lru_eviction(root / "lru", id);
+    test_duplicate_spill(root / "duplicate", id);
     test_cache_callback(root / "callback", id);
     fs::remove_all(root);
     std::printf("conversation_spill_test: %d checks passed\n", checks);

@@ -79,7 +79,7 @@ public:
 
     // Reads stage 0 and every later stage, each with its own geometry/layer range and draft K/V limits.
     bool load(const std::string& path, SavedConversation& image,
-              const std::vector<SessionReadLimits>& limits, std::string& error) const;
+              const std::vector<SessionReadLimits>& limits, std::string& error);
     bool spill(const SavedConversation& image, std::string& error);
     // Writes one session file per stage straight from the sources; no host image is captured.
     bool spill_sources(std::vector<SavedConversation> metas,
@@ -103,6 +103,7 @@ private:
         bool cvec = true;
         ConversationCheckpoint live_meta;  // ids + imgs only; no running state
         std::vector<CheckpointMeta> checkpoints;
+        uint64_t last_used = 0;            // spill or successful load; smaller is evicted first
         bool pinned() const {
             for (const auto& c : checkpoints) if (c.pinned) return true;
             return false;
@@ -126,7 +127,7 @@ private:
 
     bool enabled_ = false;
     SessionFileIdentity identity_{};
-    uint64_t budget_ = 0, bytes_ = 0, serial_ = 0;
+    uint64_t budget_ = 0, bytes_ = 0, serial_ = 0, clock_ = 0;
     size_t stale_files_wiped_ = 0, disk_evictions_ = 0;
     std::filesystem::path directory_;
     std::vector<Entry> entries_;   // oldest spill first
