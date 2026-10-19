@@ -432,3 +432,5 @@ Do not promise:
 ### Next
 
 The remaining restore ceiling is the full `SavedConversation` K/V allocation in `session_file_read`. The next design is a streamed reader plus a write-back hot/cold cache: RAM holds hot conversations, disk is written on eviction and clean shutdown, and a disk restore streams directly to the GPUs. That removes the 4.2–7.3 GB restore allocation. It is tracked separately from this change.
+
+Session-tree dispatch and retention are recorded in [AGENT_SESSION_TOPOLOGY.md](AGENT_SESSION_TOPOLOGY.md). That idea is shelved until clients send session and parent identity; without it the server cannot tell a blocked parent from an independent request.
